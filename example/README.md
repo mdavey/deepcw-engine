@@ -17,14 +17,15 @@ Python packages to install. Only Tkinter and PortAudio need to be present.
 
 ## Build the shared library
 
+The shared library is part of the engine's normal build:
+
 ```bash
-make -C example
+make
 ```
 
-This compiles `src/*.c` except `main.c` into `example/build/libdeepcw.so`. It
-recompiles with `-fPIC` because the repository's `build/libdeepcw.a` is a static
-archive and its objects were not built position-independent, so `ctypes` cannot
-load them directly.
+This produces `build/libdeepcw.so`, the static library, and the CLI. The
+`-fPIC` flag is applied to the engine objects so the same objects serve both
+the static and shared libraries.
 
 ## List input devices
 
@@ -62,7 +63,7 @@ the remaining tail, which can take a moment for the last window.
 | --- | --- |
 | `--model FILE` | ONNX model (default `model.onnx`) |
 | `--metadata FILE` | Metadata JSON (default `model.onnx.json`) |
-| `--lib FILE` | Shared library (default `example/build/libdeepcw.so`) |
+| `--lib FILE` | Shared library (default `build/libdeepcw.so`) |
 | `--device N` | PortAudio input index, `-1` for the default |
 | `--rate HZ` | Capture rate, `0` for the device's default |
 | `--channels N` | Capture channels, `0` means mono with a stereo fallback |

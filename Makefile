@@ -1,11 +1,13 @@
 CC ?= cc
 CFLAGS ?= -std=c11 -O2 -Wall -Wextra -Wpedantic
+PICFLAGS ?= -fPIC
 CPPFLAGS ?= -Iinclude -Isrc
 LDFLAGS ?=
 LDLIBS ?= -lm
 
 BUILD := build
 LIB := $(BUILD)/libdeepcw.a
+SHLIB := $(BUILD)/libdeepcw.so
 BIN := $(BUILD)/deepcw-decode
 
 SRCS := $(wildcard src/*.c)
@@ -17,16 +19,19 @@ TEST_BINS := $(addprefix $(BUILD)/,$(TEST_NAMES))
 
 .PHONY: all test clean asan
 
-all: $(LIB) $(BIN)
+all: $(LIB) $(SHLIB) $(BIN)
 
 $(BUILD):
 	@mkdir -p $(BUILD)
 
 $(BUILD)/%.o: src/%.c | $(BUILD)
-	$(CC) $(CFLAGS) $(CPPFLAGS) -MMD -MP -c $< -o $@
+	$(CC) $(CFLAGS) $(PICFLAGS) $(CPPFLAGS) -MMD -MP -c $< -o $@
 
 $(LIB): $(LIBOBJS)
 	$(AR) rcs $@ $^
+
+$(SHLIB): $(LIBOBJS)
+	$(CC) -shared $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
 $(BIN): $(BUILD)/main.o $(LIB)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(BUILD)/main.o $(LIB) $(LDFLAGS) -o $@ $(LDLIBS)

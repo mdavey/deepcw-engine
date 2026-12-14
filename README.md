@@ -29,6 +29,7 @@ This produces:
 
 ```text
 build/libdeepcw.a
+build/libdeepcw.so
 build/deepcw-decode
 ```
 
@@ -78,11 +79,11 @@ ffmpeg -i input.wav -ac 1 -ar 3200 -sample_fmt s16 target.wav
 
 `example/` contains a small live decoder: PortAudio input, `libdeepcw.so` loaded
 through `ctypes`, and a Tkinter window with a live 0–1600 Hz waterfall. It needs
-only Python's standard library plus the PortAudio runtime. Build the shared
-library first, then run it:
+only Python's standard library plus the PortAudio runtime. Build the engine,
+then run it:
 
 ```bash
-make -C example
+make
 python3 example/deepcw_tk.py --list-devices
 python3 example/deepcw_tk.py
 ```

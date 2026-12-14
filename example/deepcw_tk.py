@@ -4,10 +4,9 @@
 This is a deliberately small example. It uses nothing outside the Python
 standard library: PortAudio and the C decoder are both loaded with ctypes.
 
-First build the shared library (the project's static libdeepcw.a cannot be
-loaded by ctypes):
+First build the engine (this also produces the shared library):
 
-    make -C example
+    make
 
 Then list input devices and run:
 
@@ -1002,8 +1001,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--model", type=Path, default=REPO / "model.onnx")
     parser.add_argument("--metadata", type=Path, default=REPO / "model.onnx.json")
-    parser.add_argument("--lib", type=Path, default=HERE / "build" / "libdeepcw.so",
-                        help="shared library built by `make -C example`")
+    parser.add_argument("--lib", type=Path, default=REPO / "build" / "libdeepcw.so",
+                        help="shared library built by `make`")
     parser.add_argument("--device", type=int, default=-1,
                         help="PortAudio input device index (-1 = default)")
     parser.add_argument("--rate", type=int, default=0,
@@ -1047,7 +1046,7 @@ def main(argv: list[str] | None = None) -> int:
         engine = DeepCW(args.lib)
     except OSError as exc:
         print(f"error: cannot load {args.lib}: {exc}\n"
-              f"Build it first with: make -C {HERE}", file=sys.stderr)
+              f"Build it first with: make -C {REPO}", file=sys.stderr)
         pa.terminate()
         return 1
 
