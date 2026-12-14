@@ -1,0 +1,48 @@
+CC ?= cc
+CFLAGS ?= -std=c11 -O2 -Wall -Wextra -Wpedantic
+CPPFLAGS ?= -Iinclude -Isrc
+LDFLAGS ?=
+LDLIBS ?= -lm
+
+BUILD := build
+LIB := $(BUILD)/libdeepcw.a
+BIN := $(BUILD)/deepcw-decode
+
+SRCS := $(wildcard src/*.c)
+OBJS := $(patsubst src/%.c,$(BUILD)/%.o,$(SRCS))
+LIBOBJS := $(filter-out $(BUILD)/main.o,$(OBJS))
+
+TEST_NAMES := test_audio test_model test_decode test_stream
+TEST_BINS := $(addprefix $(BUILD)/,$(TEST_NAMES))
+
+.PHONY: all test clean asan
+
+all: $(LIB) $(BIN)
+
+$(BUILD):
+	@mkdir -p $(BUILD)
+
+$(BUILD)/%.o: src/%.c | $(BUILD)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -MMD -MP -c $< -o $@
+
+$(LIB): $(LIBOBJS)
+	$(AR) rcs $@ $^
+
+$(BIN): $(BUILD)/main.o $(LIB)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(BUILD)/main.o $(LIB) $(LDFLAGS) -o $@ $(LDLIBS)
+
+$(BUILD)/test_%: tests/test_%.c $(LIB)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(LIB) $(LDFLAGS) -o $@ $(LDLIBS)
+
+test: $(TEST_BINS)
+	@for t in $(TEST_BINS); do echo "== $$t =="; ./$$t || exit 1; done
+
+asan:
+	$(MAKE) clean
+	$(MAKE) CFLAGS="$(CFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer -g -O1" \
+	        LDFLAGS="$(LDFLAGS) -fsanitize=address,undefined" test
+
+clean:
+	rm -rf $(BUILD)
+
+-include $(OBJS:.o=.d)

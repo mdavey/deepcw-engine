@@ -1,3 +1,16 @@
+"""Reference DeepCW decoder, for development comparisons only.
+
+This is the original Python/ONNX Runtime implementation. It is not part of the
+C build and is not required to run or test the C decoder. Use it to compare a
+C decode against the reference on the same audio:
+
+    python3 tools/reference_decode.py --model model.onnx \
+        --metadata model.onnx.json --wav test.wav
+
+Requires ``numpy`` and ``onnxruntime``. The C implementation is the primary
+decoder; this file is kept as an oracle for porting and regression work.
+"""
+
 from __future__ import annotations
 
 import argparse
@@ -417,8 +430,12 @@ class Decoder:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Decode Morse code audio with the DeepCW ONNX model.")
-    parser.add_argument("--model", type=Path, default=Path("../../model.onnx"), help="Path to model.onnx.")
-    parser.add_argument("--metadata", type=Path, default=Path("../../model.onnx.json"), help="Path to model metadata JSON.")
+    parser.add_argument("--model", type=Path,
+                        default=Path(__file__).resolve().parent.parent / "model.onnx",
+                        help="Path to model.onnx.")
+    parser.add_argument("--metadata", type=Path,
+                        default=Path(__file__).resolve().parent.parent / "model.onnx.json",
+                        help="Path to model metadata JSON.")
     parser.add_argument("--wav", type=Path, required=True, help="Path to a PCM WAV file of any length.")
     args = parser.parse_args()
 

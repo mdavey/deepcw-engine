@@ -33,6 +33,13 @@ ENV/
 .coverage
 htmlcov/
 
+# C build output
+*.o
+*.a
+*.d
+*.so
+*.exe
+
 # Build and runtime output
 build/
 dist/
@@ -41,6 +48,7 @@ tmp/
 temp/
 *.tmp
 *.log
+*.prof
 
 # Local environment
 .env

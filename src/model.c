@@ -1,0 +1,1051 @@
+#include "model.h"
+#include "util.h"
+
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static const DcOnnxTensor *need_init(const DcOnnxModel *m, const char *name,
+                                     char *err, size_t err_len) {
+    const DcOnnxTensor *t = dc_onnx_find_init(m, name);
+    if (t == NULL) {
+        dc_set_error(err, err_len, "model is missing initializer '%s'", name);
+    }
+    return t;
+}
+
+
+static const float *need_float_count(const DcOnnxModel *m, const char *name,
+                                     size_t count, char *err, size_t err_len) {
+    const DcOnnxTensor *t = need_init(m, name, err, err_len);
+    if (t == NULL) {
+        return NULL;
+    }
+    if (t->data_type != DC_ONNX_FLOAT || t->count != count) {
+        dc_set_error(err, err_len, "initializer '%s' has wrong shape", name);
+        return NULL;
+    }
+    return (const float *)t->data;
+}
+
+static const DcOnnxNode *find_consumer(const DcOnnxModel *m, const char *output,
+                                       const char *op_type) {
+    if (output == NULL) {
+        return NULL;
+    }
+    for (int i = 0; i < m->n_nodes; i++) {
+        const DcOnnxNode *n = &m->nodes[i];
+        if (strcmp(n->op_type, op_type) != 0) {
+            continue;
+        }
+        for (int j = 0; j < n->n_inputs; j++) {
+            if (n->inputs[j] != NULL && strcmp(n->inputs[j], output) == 0) {
+                return n;
+            }
+        }
+    }
+    return NULL;
+}
+
+static const DcOnnxTensor *weight_for_bias(const DcOnnxModel *m,
+                                           const char *bias_name,
+                                           char *err, size_t err_len) {
+    const DcOnnxNode *add = NULL;
+    for (int i = 0; i < m->n_nodes; i++) {
+        const DcOnnxNode *n = &m->nodes[i];
+        if (strcmp(n->op_type, "Add") != 0) {
+            continue;
+        }
+        for (int j = 0; j < n->n_inputs; j++) {
+            if (n->inputs[j] != NULL && strcmp(n->inputs[j], bias_name) == 0) {
+                add = n;
+                break;
+            }
+        }
+        if (add != NULL) {
+            break;
+        }
+    }
+    if (add == NULL || add->n_inputs != 2) {
+        dc_set_error(err, err_len, "cannot find bias add for '%s'", bias_name);
+        return NULL;
+    }
+    const char *other = (strcmp(add->inputs[0], bias_name) == 0)
+                            ? add->inputs[1]
+                            : add->inputs[0];
+    const DcOnnxNode *mm = NULL;
+    for (int i = 0; i < m->n_nodes; i++) {
+        const DcOnnxNode *n = &m->nodes[i];
+        if (strcmp(n->op_type, "MatMul") == 0 && n->n_inputs == 2 &&
+            strcmp(n->outputs[0], other) == 0) {
+            mm = n;
+            break;
+        }
+    }
+    if (mm == NULL) {
+        dc_set_error(err, err_len, "cannot find MatMul feeding '%s'", bias_name);
+        return NULL;
+    }
+    return need_init(m, mm->inputs[1], err, err_len);
+}
+
+static const DcOnnxTensor *need_weight_for_bias(const DcOnnxModel *m,
+                                                const char *bias_name,
+                                                char *err, size_t err_len) {
+    const DcOnnxTensor *t = weight_for_bias(m, bias_name, err, err_len);
+    if (t == NULL) {
+        return NULL;
+    }
+    if (t->data_type != DC_ONNX_FLOAT) {
+        dc_set_error(err, err_len, "weight for '%s' is not float32", bias_name);
+        return NULL;
+    }
+    return t;
+}
+
+static int load_frontend(DcModel *model, char *err, size_t err_len) {
+    const DcOnnxModel *m = &model->onnx;
+    int H = 1;
+    int W = model->input_bins;
+    int in_channels = 1;
+    int n = 0;
+    for (;;) {
+        char wname[128];
+        snprintf(wname, sizeof(wname), "frontend_qdq_%d_weight_int8", n);
+        const DcOnnxTensor *wint = dc_onnx_find_init(m, wname);
+        if (wint == NULL) {
+            break;
+        }
+        if (n >= (int)(sizeof(model->frontend) / sizeof(model->frontend[0]))) {
+            dc_set_error(err, err_len, "too many frontend stages");
+            return -1;
+        }
+        if (wint->data_type != DC_ONNX_INT8 || wint->rank != 4) {
+            dc_set_error(err, err_len, "frontend weight '%s' has wrong type/shape", wname);
+            return -1;
+        }
+        DcFrontendStage *st = &model->frontend[n];
+        memset(st, 0, sizeof(*st));
+        st->out_channels = (int)wint->dims[0];
+        st->in_channels = (int)wint->dims[1];
+        st->kh = (int)wint->dims[2];
+        st->kw = (int)wint->dims[3];
+        if (st->in_channels != in_channels) {
+            dc_set_error(err, err_len, "frontend channel chain is inconsistent at stage %d", n);
+            return -1;
+        }
+
+        char dqname[128];
+        snprintf(dqname, sizeof(dqname), "frontend_qdq_%d_weight_dq", n);
+        const DcOnnxNode *dq = dc_onnx_find_node_output(m, dqname);
+        if (dq == NULL || strcmp(dq->op_type, "DequantizeLinear") != 0) {
+            dc_set_error(err, err_len, "cannot find dequantize node for stage %d", n);
+            return -1;
+        }
+        const DcOnnxNode *conv = find_consumer(m, dqname, "Conv");
+        if (conv == NULL) {
+            dc_set_error(err, err_len, "cannot find conv node for stage %d", n);
+            return -1;
+        }
+        int npads = 0;
+        const int64_t *pads = dc_onnx_attr_ints(conv, "pads", &npads);
+        if (npads == 4) {
+            st->ph = (int)pads[0];
+            st->pw = (int)pads[2];
+            if (pads[1] != pads[0] || pads[3] != pads[2]) {
+                dc_set_error(err, err_len, "asymmetric conv padding is unsupported");
+                return -1;
+            }
+        }
+        int nstrides = 0;
+        const int64_t *strides = dc_onnx_attr_ints(conv, "strides", &nstrides);
+        st->sh = 1;
+        st->sw = 1;
+        if (nstrides == 2) {
+            st->sh = (int)strides[0];
+            st->sw = (int)strides[1];
+        }
+        st->groups = (int)dc_onnx_attr_int(conv, "group", 1);
+        if (st->groups != 1) {
+            dc_set_error(err, err_len, "frontend conv groups are unsupported");
+            return -1;
+        }
+        int nks = 0;
+        const int64_t *ks = dc_onnx_attr_ints(conv, "kernel_shape", &nks);
+        if (nks == 2 && (ks[0] != st->kh || ks[1] != st->kw)) {
+            dc_set_error(err, err_len, "frontend kernel shape mismatch");
+            return -1;
+        }
+
+        char sname[128];
+        snprintf(sname, sizeof(sname), "frontend_qdq_%d_input_scale", n);
+        const DcOnnxTensor *scale = need_init(m, sname, err, err_len);
+        if (scale == NULL || scale->data_type != DC_ONNX_FLOAT || scale->count < 1) {
+            dc_set_error(err, err_len, "frontend input scale '%s' is invalid", sname);
+            return -1;
+        }
+        st->input_scale = ((const float *)scale->data)[0];
+        char zname[128];
+        snprintf(zname, sizeof(zname), "frontend_qdq_%d_input_zero_point", n);
+        const DcOnnxTensor *zp = need_init(m, zname, err, err_len);
+        if (zp == NULL || zp->data_type != DC_ONNX_UINT8 || zp->count < 1) {
+            dc_set_error(err, err_len, "frontend input zero point '%s' is invalid", zname);
+            return -1;
+        }
+        st->input_zero_point = ((const uint8_t *)zp->data)[0];
+
+        char wsname[128], wzname[128];
+        snprintf(wsname, sizeof(wsname), "frontend_qdq_%d_weight_scale", n);
+        snprintf(wzname, sizeof(wzname), "frontend_qdq_%d_weight_zero_point", n);
+        const DcOnnxTensor *wscale = need_init(m, wsname, err, err_len);
+        const DcOnnxTensor *wzp = need_init(m, wzname, err, err_len);
+        if (wscale == NULL || wscale->data_type != DC_ONNX_FLOAT ||
+            wscale->count != (size_t)st->out_channels) {
+            dc_set_error(err, err_len, "frontend weight scale '%s' is invalid", wsname);
+            return -1;
+        }
+        if (wzp == NULL || wzp->data_type != DC_ONNX_INT8 ||
+            wzp->count != (size_t)st->out_channels) {
+            dc_set_error(err, err_len, "frontend weight zero point '%s' is invalid", wzname);
+            return -1;
+        }
+        size_t wcount = (size_t)st->out_channels * (size_t)st->in_channels *
+                        (size_t)st->kh * (size_t)st->kw;
+        st->weight = (float *)dc_malloc(wcount * sizeof(float), err, err_len);
+        if (st->weight == NULL) {
+            return -1;
+        }
+        const int8_t *wq = (const int8_t *)wint->data;
+        const float *ws = (const float *)wscale->data;
+        const int8_t *wz = (const int8_t *)wzp->data;
+        size_t per_out = wcount / (size_t)st->out_channels;
+        for (int o = 0; o < st->out_channels; o++) {
+            float s = ws[o];
+            float z = (float)wz[o];
+            for (size_t k = 0; k < per_out; k++) {
+                st->weight[(size_t)o * per_out + k] =
+                    ((float)wq[(size_t)o * per_out + k] - z) * s;
+            }
+        }
+
+        const DcOnnxNode *reshape1 = find_consumer(m, conv->outputs[0], "Reshape");
+        const DcOnnxNode *inst = reshape1 ? find_consumer(m, reshape1->outputs[0],
+                                                         "InstanceNormalization")
+                                          : NULL;
+        const DcOnnxNode *reshape2 = inst ? find_consumer(m, inst->outputs[0], "Reshape")
+                                          : NULL;
+        const DcOnnxNode *mul = reshape2 ? find_consumer(m, reshape2->outputs[0], "Mul")
+                                         : NULL;
+        const DcOnnxNode *add = mul ? find_consumer(m, mul->outputs[0], "Add") : NULL;
+        if (reshape1 == NULL || inst == NULL || reshape2 == NULL ||
+            mul == NULL || add == NULL) {
+            dc_set_error(err, err_len, "cannot trace group norm for frontend stage %d", n);
+            return -1;
+        }
+        if (reshape1->n_inputs != 2 || reshape1->inputs[1] == NULL) {
+            dc_set_error(err, err_len, "frontend group norm reshape is malformed");
+            return -1;
+        }
+        const DcOnnxTensor *shape = need_init(m, reshape1->inputs[1], err, err_len);
+        if (shape == NULL || shape->data_type != DC_ONNX_INT64 || shape->count != 3) {
+            dc_set_error(err, err_len, "frontend group norm shape is invalid");
+            return -1;
+        }
+        const int64_t *sv = (const int64_t *)shape->data;
+        if (sv[0] != 0 || sv[2] != -1 || sv[1] <= 0) {
+            dc_set_error(err, err_len, "frontend group norm groups are invalid");
+            return -1;
+        }
+        st->groups = (int)sv[1];
+        if ((st->out_channels % st->groups) != 0) {
+            dc_set_error(err, err_len, "frontend group count does not divide channels");
+            return -1;
+        }
+
+        const char *aff_w_name = (strcmp(mul->inputs[0], reshape2->outputs[0]) == 0)
+                                     ? mul->inputs[1]
+                                     : mul->inputs[0];
+        const char *aff_b_name = (strcmp(add->inputs[0], mul->outputs[0]) == 0)
+                                     ? add->inputs[1]
+                                     : add->inputs[0];
+        st->affine_w = need_float_count(m, aff_w_name,
+                                        (size_t)st->out_channels, err, err_len);
+        st->affine_b = need_float_count(m, aff_b_name,
+                                        (size_t)st->out_channels, err, err_len);
+        if (st->affine_w == NULL || st->affine_b == NULL) {
+            return -1;
+        }
+
+        int Ho = (H + 2 * st->ph - st->kh) / st->sh + 1;
+        int Wo = (W + 2 * st->pw - st->kw) / st->sw + 1;
+        if (Ho <= 0 || Wo <= 0) {
+            dc_set_error(err, err_len, "frontend output is empty");
+            return -1;
+        }
+        H = Ho;
+        W = Wo;
+        in_channels = st->out_channels;
+        n++;
+    }
+    if (n == 0) {
+        dc_set_error(err, err_len, "model has no frontend stages");
+        return -1;
+    }
+    model->n_frontend = n;
+    model->flat = in_channels * W;
+    return 0;
+}
+
+static int load_blocks(DcModel *model, char *err, size_t err_len) {
+    const DcOnnxModel *m = &model->onnx;
+    int count = 0;
+    for (;;) {
+        char name[128];
+        snprintf(name, sizeof(name), "encoder.%d.ffn1.norm.weight", count);
+        if (dc_onnx_find_init(m, name) == NULL) {
+            break;
+        }
+        count++;
+    }
+    if (count == 0) {
+        dc_set_error(err, err_len, "model has no encoder blocks");
+        return -1;
+    }
+    model->blocks = count;
+    model->block_data = (DcBlock *)dc_calloc((size_t)count, sizeof(DcBlock),
+                                             err, err_len);
+    if (model->block_data == NULL) {
+        return -1;
+    }
+
+    for (int i = 0; i < count; i++) {
+        DcBlock *b = &model->block_data[i];
+        char p[128];
+        char n1[160], n2[160];
+#define NAME(fmt, ...) (snprintf(p, sizeof(p), fmt, __VA_ARGS__), p)
+        b->ffn1_norm_w = need_float_count(m, NAME("encoder.%d.ffn1.norm.weight", i),
+                                          (size_t)model->hidden, err, err_len);
+        b->ffn1_norm_b = need_float_count(m, NAME("encoder.%d.ffn1.norm.bias", i),
+                                          (size_t)model->hidden, err, err_len);
+        snprintf(n1, sizeof(n1), "encoder.%d.ffn1.linear1.bias", i);
+        snprintf(n2, sizeof(n2), "encoder.%d.ffn1.linear2.bias", i);
+        const DcOnnxTensor *w1 = need_weight_for_bias(m, n1, err, err_len);
+        const DcOnnxTensor *w2 = need_weight_for_bias(m, n2, err, err_len);
+        const DcOnnxTensor *b1 = need_init(m, n1, err, err_len);
+        const DcOnnxTensor *b2 = need_init(m, n2, err, err_len);
+        if (w1 == NULL || w2 == NULL || b1 == NULL || b2 == NULL) {
+            return -1;
+        }
+        if (w1->count != (size_t)model->hidden * (size_t)model->ffn_hidden ||
+            w2->count != (size_t)model->ffn_hidden * (size_t)model->hidden ||
+            b1->count != (size_t)model->ffn_hidden ||
+            b2->count != (size_t)model->hidden) {
+            dc_set_error(err, err_len, "ffn1 shape mismatch in block %d", i);
+            return -1;
+        }
+        b->ffn1_w1 = (const float *)w1->data;
+        b->ffn1_w2 = (const float *)w2->data;
+        b->ffn1_b1 = (const float *)b1->data;
+        b->ffn1_b2 = (const float *)b2->data;
+
+        b->attn_norm_w = need_float_count(m, NAME("encoder.%d.attn_norm.weight", i),
+                                          (size_t)model->hidden, err, err_len);
+        b->attn_norm_b = need_float_count(m, NAME("encoder.%d.attn_norm.bias", i),
+                                          (size_t)model->hidden, err, err_len);
+        snprintf(n1, sizeof(n1), "encoder.%d.self_attn.in_proj_bias", i);
+        const DcOnnxTensor *inw = need_weight_for_bias(m, n1, err, err_len);
+        const DcOnnxTensor *inb = need_init(m, n1, err, err_len);
+        b->out_proj_w = need_float_count(m, NAME("encoder.%d.self_attn.out_proj.weight", i),
+                                         (size_t)model->hidden * (size_t)model->hidden,
+                                         err, err_len);
+        b->out_proj_b = need_float_count(m, NAME("encoder.%d.self_attn.out_proj.bias", i),
+                                         (size_t)model->hidden, err, err_len);
+        if (inw == NULL || inb == NULL || b->out_proj_w == NULL ||
+            b->out_proj_b == NULL) {
+            return -1;
+        }
+        if (inw->count != (size_t)model->hidden * 3u * (size_t)model->hidden ||
+            inb->count != 3u * (size_t)model->hidden) {
+            dc_set_error(err, err_len, "attention input projection shape mismatch");
+            return -1;
+        }
+        b->in_proj_w = (const float *)inw->data;
+        b->in_proj_b = (const float *)inb->data;
+
+        b->conv_norm_w = need_float_count(m, NAME("encoder.%d.conv_module.norm.weight", i),
+                                          (size_t)model->hidden, err, err_len);
+        b->conv_norm_b = need_float_count(m, NAME("encoder.%d.conv_module.norm.bias", i),
+                                          (size_t)model->hidden, err, err_len);
+        b->pw1_w = need_float_count(m, NAME("encoder.%d.conv_module.pointwise_in.weight", i),
+                                    2u * (size_t)model->hidden * (size_t)model->hidden,
+                                    err, err_len);
+        b->pw1_b = need_float_count(m, NAME("encoder.%d.conv_module.pointwise_in.bias", i),
+                                    2u * (size_t)model->hidden, err, err_len);
+        const DcOnnxTensor *dwt = need_init(m, NAME("encoder.%d.conv_module.depthwise.weight", i),
+                                            err, err_len);
+        const DcOnnxTensor *dwb = need_init(m, NAME("encoder.%d.conv_module.depthwise.bias", i),
+                                            err, err_len);
+        if (b->pw1_w == NULL || b->pw1_b == NULL || dwt == NULL || dwb == NULL) {
+            return -1;
+        }
+        if (dwt->data_type != DC_ONNX_FLOAT || dwt->rank < 2) {
+            dc_set_error(err, err_len, "depthwise weight shape is invalid");
+            return -1;
+        }
+        b->dw_kernel = (int)dwt->dims[dwt->rank - 1];
+        if (dwt->count != (size_t)model->hidden * (size_t)b->dw_kernel ||
+            dwb->count != (size_t)model->hidden) {
+            dc_set_error(err, err_len, "depthwise convolution shape mismatch");
+            return -1;
+        }
+        b->dw_w = (const float *)dwt->data;
+        b->dw_b = (const float *)dwb->data;
+        b->pw2_w = need_float_count(m, NAME("encoder.%d.conv_module.pointwise_out.weight", i),
+                                    (size_t)model->hidden * (size_t)model->hidden,
+                                    err, err_len);
+        b->pw2_b = need_float_count(m, NAME("encoder.%d.conv_module.pointwise_out.bias", i),
+                                    (size_t)model->hidden, err, err_len);
+        if (b->pw2_w == NULL || b->pw2_b == NULL) {
+            return -1;
+        }
+
+        b->ffn2_norm_w = need_float_count(m, NAME("encoder.%d.ffn2.norm.weight", i),
+                                          (size_t)model->hidden, err, err_len);
+        b->ffn2_norm_b = need_float_count(m, NAME("encoder.%d.ffn2.norm.bias", i),
+                                          (size_t)model->hidden, err, err_len);
+        snprintf(n1, sizeof(n1), "encoder.%d.ffn2.linear1.bias", i);
+        snprintf(n2, sizeof(n2), "encoder.%d.ffn2.linear2.bias", i);
+        const DcOnnxTensor *f2w1 = need_weight_for_bias(m, n1, err, err_len);
+        const DcOnnxTensor *f2w2 = need_weight_for_bias(m, n2, err, err_len);
+        const DcOnnxTensor *f2b1 = need_init(m, n1, err, err_len);
+        const DcOnnxTensor *f2b2 = need_init(m, n2, err, err_len);
+        if (f2w1 == NULL || f2w2 == NULL || f2b1 == NULL || f2b2 == NULL) {
+            return -1;
+        }
+        if (f2w1->count != (size_t)model->hidden * (size_t)model->ffn_hidden ||
+            f2w2->count != (size_t)model->ffn_hidden * (size_t)model->hidden ||
+            f2b1->count != (size_t)model->ffn_hidden ||
+            f2b2->count != (size_t)model->hidden) {
+            dc_set_error(err, err_len, "ffn2 shape mismatch in block %d", i);
+            return -1;
+        }
+        b->ffn2_w1 = (const float *)f2w1->data;
+        b->ffn2_w2 = (const float *)f2w2->data;
+        b->ffn2_b1 = (const float *)f2b1->data;
+        b->ffn2_b2 = (const float *)f2b2->data;
+
+        b->final_norm_w = need_float_count(m, NAME("encoder.%d.final_norm.weight", i),
+                                           (size_t)model->hidden, err, err_len);
+        b->final_norm_b = need_float_count(m, NAME("encoder.%d.final_norm.bias", i),
+                                           (size_t)model->hidden, err, err_len);
+        if (b->ffn1_norm_w == NULL || b->ffn1_norm_b == NULL ||
+            b->ffn2_norm_w == NULL || b->ffn2_norm_b == NULL ||
+            b->attn_norm_w == NULL || b->attn_norm_b == NULL ||
+            b->conv_norm_w == NULL || b->conv_norm_b == NULL ||
+            b->final_norm_w == NULL || b->final_norm_b == NULL) {
+            return -1;
+        }
+#undef NAME
+    }
+    return 0;
+}
+
+int dc_model_load(const char *onnx_path, const DcMetadata *meta,
+                  DcModel *model, char *err, size_t err_len) {
+    memset(model, 0, sizeof(*model));
+    model->meta = *meta;
+    model->input_bins = meta->frequency_bins;
+    model->classes = meta->num_classes;
+    model->blank_index = meta->blank_index;
+    model->n_chars = meta->n_chars;
+    memcpy(model->chars, meta->chars, sizeof(model->chars));
+    model->space_index = -1;
+    for (int i = 0; i < model->n_chars; i++) {
+        if (model->chars[i] == ' ') {
+            model->space_index = i;
+            break;
+        }
+    }
+
+    if (dc_onnx_load(onnx_path, &model->onnx, err, err_len) != 0) {
+        return -1;
+    }
+
+    const DcOnnxTensor *inp = need_weight_for_bias(&model->onnx,
+                                                   "input_projection.bias",
+                                                   err, err_len);
+    const DcOnnxTensor *inpb = need_init(&model->onnx, "input_projection.bias",
+                                         err, err_len);
+    if (inp == NULL || inpb == NULL) {
+        dc_model_free(model);
+        return -1;
+    }
+    if (inp->rank != 2 || inp->data_type != DC_ONNX_FLOAT) {
+        dc_set_error(err, err_len, "input projection weight has wrong shape");
+        dc_model_free(model);
+        return -1;
+    }
+    model->flat = (int)inp->dims[0];
+    model->hidden = (int)inp->dims[1];
+    model->input_proj_w = (const float *)inp->data;
+    model->input_proj_b = (const float *)inpb->data;
+    if (inpb->data_type != DC_ONNX_FLOAT || inpb->count != (size_t)model->hidden) {
+        dc_set_error(err, err_len, "input_projection.bias has wrong shape");
+        dc_model_free(model);
+        return -1;
+    }
+
+    model->input_norm_w = need_float_count(&model->onnx, "input_norm.weight",
+                                           (size_t)model->hidden, err, err_len);
+    model->input_norm_b = need_float_count(&model->onnx, "input_norm.bias",
+                                           (size_t)model->hidden, err, err_len);
+    if (model->input_norm_w == NULL || model->input_norm_b == NULL) {
+        dc_model_free(model);
+        return -1;
+    }
+
+    model->posenc_exp = need_float_count(&model->onnx, "exp",
+                                         (size_t)model->hidden / 2u, err, err_len);
+    if (model->posenc_exp == NULL) {
+        dc_model_free(model);
+        return -1;
+    }
+
+    if (load_frontend(model, err, err_len) != 0) {
+        dc_model_free(model);
+        return -1;
+    }
+
+    /* Derive the head count from the single integer scalar Mul in the graph. */
+    int heads = 0;
+    for (int i = 0; i < model->onnx.n_nodes; i++) {
+        const DcOnnxNode *n = &model->onnx.nodes[i];
+        if (strcmp(n->op_type, "Mul") != 0) {
+            continue;
+        }
+        for (int j = 0; j < n->n_inputs; j++) {
+            const DcOnnxTensor *t = dc_onnx_find_init(&model->onnx, n->inputs[j]);
+            if (t == NULL || t->data_type != DC_ONNX_INT64 || t->count != 1) {
+                continue;
+            }
+            int64_t v = ((const int64_t *)t->data)[0];
+            if (v > 2 && v < model->hidden && (model->hidden % (int)v) == 0) {
+                if (heads != 0 && heads != (int)v) {
+                    dc_set_error(err, err_len, "ambiguous attention head count");
+                    dc_model_free(model);
+                    return -1;
+                }
+                heads = (int)v;
+            }
+        }
+    }
+    if (heads <= 0) {
+        dc_set_error(err, err_len, "cannot determine attention head count");
+        dc_model_free(model);
+        return -1;
+    }
+    model->heads = heads;
+    model->head_dim = model->hidden / heads;
+
+    /* ffn_hidden is the length of the first FFN bias. */
+    const DcOnnxTensor *ffnb = need_init(&model->onnx,
+                                         "encoder.0.ffn1.linear1.bias",
+                                         err, err_len);
+    if (ffnb == NULL || ffnb->count == 0 || ffnb->data_type != DC_ONNX_FLOAT) {
+        dc_set_error(err, err_len, "cannot determine FFN hidden size");
+        dc_model_free(model);
+        return -1;
+    }
+    model->ffn_hidden = (int)ffnb->count;
+    if (model->ffn_hidden != 2 * model->hidden) {
+        dc_set_error(err, err_len, "unexpected FFN expansion factor");
+        dc_model_free(model);
+        return -1;
+    }
+
+    if (load_blocks(model, err, err_len) != 0) {
+        dc_model_free(model);
+        return -1;
+    }
+
+    model->out_norm_w = need_float_count(&model->onnx, "output_norm.weight",
+                                         (size_t)model->hidden, err, err_len);
+    model->out_norm_b = need_float_count(&model->onnx, "output_norm.bias",
+                                         (size_t)model->hidden, err, err_len);
+    if (model->out_norm_w == NULL || model->out_norm_b == NULL) {
+        dc_model_free(model);
+        return -1;
+    }
+
+    const DcOnnxTensor *cls_w = need_weight_for_bias(&model->onnx, "classifier.bias",
+                                                      err, err_len);
+    const DcOnnxTensor *cls_b = need_init(&model->onnx, "classifier.bias",
+                                          err, err_len);
+    if (cls_w == NULL || cls_b == NULL) {
+        dc_model_free(model);
+        return -1;
+    }
+    if (cls_w->count != (size_t)model->hidden * (size_t)model->classes ||
+        cls_b->count != (size_t)model->classes) {
+        dc_set_error(err, err_len, "classifier shape mismatch");
+        dc_model_free(model);
+        return -1;
+    }
+    model->cls_w = (const float *)cls_w->data;
+    model->cls_b = (const float *)cls_b->data;
+
+    if (model->flat != (int)inp->dims[0]) {
+        dc_set_error(err, err_len, "frontend/projection size mismatch");
+        dc_model_free(model);
+        return -1;
+    }
+    return 0;
+}
+
+void dc_model_free(DcModel *model) {
+    if (model == NULL) {
+        return;
+    }
+    for (int i = 0; i < model->n_frontend; i++) {
+        free(model->frontend[i].weight);
+    }
+    free(model->block_data);
+    dc_onnx_free(&model->onnx);
+    memset(model, 0, sizeof(*model));
+}
+
+static uint32_t hash_float(const float *data, size_t count) {
+    return dc_fnv1a(data, count * sizeof(float));
+}
+
+void dc_model_info(const DcModel *model, FILE *out) {
+    fprintf(out, "hidden=%d input_bins=%d flat=%d blocks=%d heads=%d head_dim=%d\n",
+            model->hidden, model->input_bins, model->flat, model->blocks,
+            model->heads, model->head_dim);
+    fprintf(out, "ffn_hidden=%d classes=%d blank_index=%d space_index=%d\n",
+            model->ffn_hidden, model->classes, model->blank_index,
+            model->space_index);
+    fprintf(out, "frontend=%d\n", model->n_frontend);
+    for (int i = 0; i < model->n_frontend; i++) {
+        const DcFrontendStage *s = &model->frontend[i];
+        fprintf(out, "  stage%d out=%d in=%d k=%dx%d stride=%dx%d pad=%dx%d groups=%d\n",
+                i, s->out_channels, s->in_channels, s->kh, s->kw, s->sh, s->sw,
+                s->ph, s->pw, s->groups);
+    }
+    fprintf(out, "weights_fnv=%08x\n", hash_float(model->input_proj_w,
+                                                  (size_t)model->flat * model->hidden));
+    fprintf(out, "cls_fnv=%08x\n", hash_float(model->cls_w,
+                                               (size_t)model->hidden * model->classes));
+    for (int i = 0; i < model->blocks; i++) {
+        const DcBlock *b = &model->block_data[i];
+        uint32_t h = hash_float(b->ffn1_w1,
+                                (size_t)model->hidden * model->ffn_hidden);
+        h ^= hash_float(b->in_proj_w,
+                        3u * (size_t)model->hidden * model->hidden);
+        h ^= hash_float(b->dw_w, (size_t)model->hidden * b->dw_kernel);
+        h ^= hash_float(b->ffn2_w1,
+                        (size_t)model->hidden * model->ffn_hidden);
+        fprintf(out, "  block%d_fnv=%08x dw_kernel=%d\n", i, h, b->dw_kernel);
+    }
+}
+
+static void quantize_input(const float *x, size_t n, float scale, uint8_t zp,
+                           float *out) {
+    for (size_t i = 0; i < n; i++) {
+        float q = nearbyintf(x[i] / scale) + (float)zp;
+        if (q < 0.0f) q = 0.0f;
+        if (q > 255.0f) q = 255.0f;
+        out[i] = (q - (float)zp) * scale;
+    }
+}
+
+static void conv2d(const float *x, int in_c, int H, int W,
+                   const float *w, int out_c, int kh, int kw,
+                   int sh, int sw, int ph, int pw,
+                   float *y, int Ho, int Wo) {
+    size_t out_count = (size_t)out_c * (size_t)Ho * (size_t)Wo;
+    memset(y, 0, out_count * sizeof(float));
+    for (int o = 0; o < out_c; o++) {
+        for (int i = 0; i < in_c; i++) {
+            const float *wp = w + (((size_t)o * (size_t)in_c + (size_t)i) *
+                                   (size_t)kh * (size_t)kw);
+            const float *xp = x + (size_t)i * (size_t)H * (size_t)W;
+            for (int ky = 0; ky < kh; ky++) {
+                for (int kx = 0; kx < kw; kx++) {
+                    float wv = wp[(size_t)ky * (size_t)kw + (size_t)kx];
+                    int y0 = ky - ph;
+                    int x0 = kx - pw;
+                    for (int oy = 0; oy < Ho; oy++) {
+                        int iy = oy * sh + y0;
+                        if (iy < 0 || iy >= H) continue;
+                        float *yp = y + ((size_t)o * (size_t)Ho + (size_t)oy) * (size_t)Wo;
+                        const float *xrow = xp + (size_t)iy * (size_t)W;
+                        for (int ox = 0; ox < Wo; ox++) {
+                            int ix = ox * sw + x0;
+                            if (ix < 0 || ix >= W) continue;
+                            yp[ox] += wv * xrow[ix];
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+static void groupnorm_relu(float *x, int C, int H, int W, int groups,
+                           const float *aff_w, const float *aff_b) {
+    int per_group = C / groups;
+    size_t spatial = (size_t)H * (size_t)W;
+    for (int g = 0; g < groups; g++) {
+        double sum = 0.0;
+        double sumsq = 0.0;
+        size_t n = (size_t)per_group * spatial;
+        for (int c = 0; c < per_group; c++) {
+            const float *p = x + (size_t)(g * per_group + c) * spatial;
+            for (size_t i = 0; i < spatial; i++) {
+                double v = p[i];
+                sum += v;
+                sumsq += v * v;
+            }
+        }
+        double mean = sum / (double)n;
+        double var = sumsq / (double)n - mean * mean;
+        if (var < 0.0) var = 0.0;
+        double inv = 1.0 / sqrt(var + 1e-5);
+        for (int c = 0; c < per_group; c++) {
+            int ci = g * per_group + c;
+            float *p = x + (size_t)ci * spatial;
+            float aw = aff_w[ci];
+            float ab = aff_b[ci];
+            for (size_t i = 0; i < spatial; i++) {
+                float v = (float)(((double)p[i] - mean) * inv);
+                v = v * aw + ab;
+                p[i] = v > 0.0f ? v : 0.0f;
+            }
+        }
+    }
+}
+
+static void layernorm_rows(const float *x, float *y, int T, int C,
+                           const float *w, const float *b, float eps) {
+    for (int t = 0; t < T; t++) {
+        const float *xp = x + (size_t)t * C;
+        float *yp = y + (size_t)t * C;
+        double sum = 0.0;
+        double sumsq = 0.0;
+        for (int c = 0; c < C; c++) {
+            double v = xp[c];
+            sum += v;
+            sumsq += v * v;
+        }
+        double mean = sum / (double)C;
+        double var = sumsq / (double)C - mean * mean;
+        if (var < 0.0) var = 0.0;
+        double inv = 1.0 / sqrt(var + (double)eps);
+        for (int c = 0; c < C; c++) {
+            yp[c] = (float)(((double)xp[c] - mean) * inv) * w[c] + b[c];
+        }
+    }
+}
+
+/* y[t*N+n] = sum_k x[t*K+k] * w[k*N+n] + b[n] */
+static void linear_nt(const float *x, int T, int K, const float *w, int N,
+                      const float *b, float *y) {
+    for (int t = 0; t < T; t++) {
+        const float *xp = x + (size_t)t * K;
+        float *yp = y + (size_t)t * N;
+        for (int n = 0; n < N; n++) {
+            float sum = b ? b[n] : 0.0f;
+            for (int k = 0; k < K; k++) {
+                sum += xp[k] * w[(size_t)k * N + (size_t)n];
+            }
+            yp[n] = sum;
+        }
+    }
+}
+
+/* y[t*N+n] = sum_k x[t*K+k] * w[n*K+k] + b[n] */
+static void linear_nn(const float *x, int T, int K, const float *w, int N,
+                      const float *b, float *y) {
+    for (int t = 0; t < T; t++) {
+        const float *xp = x + (size_t)t * K;
+        float *yp = y + (size_t)t * N;
+        for (int n = 0; n < N; n++) {
+            const float *wp = w + (size_t)n * K;
+            float sum = b ? b[n] : 0.0f;
+            for (int k = 0; k < K; k++) {
+                sum += xp[k] * wp[k];
+            }
+            yp[n] = sum;
+        }
+    }
+}
+
+static float silu(float x) {
+    return x / (1.0f + expf(-x));
+}
+
+static void ffn_forward(const float *x, float *out, int T, int C, int hidden,
+                        const float *w1, const float *b1,
+                        const float *w2, const float *b2, float *tmp) {
+    linear_nt(x, T, C, w1, hidden, b1, tmp);
+    size_t n = (size_t)T * (size_t)hidden;
+    for (size_t i = 0; i < n; i++) {
+        tmp[i] = silu(tmp[i]);
+    }
+    linear_nt(tmp, T, hidden, w2, C, b2, out);
+}
+
+static void attention_forward(const DcModel *m, const DcBlock *b,
+                              const float *x, float *out, int T,
+                              float *qkv, float *scores, float *attn) {
+    int C = m->hidden;
+    int heads = m->heads;
+    int hd = m->head_dim;
+    linear_nt(x, T, C, b->in_proj_w, 3 * C, b->in_proj_b, qkv);
+    float scale = powf((float)hd, -0.25f);
+    for (int h = 0; h < heads; h++) {
+        for (int t = 0; t < T; t++) {
+            float *row = scores + ((size_t)h * T + t) * T;
+            for (int u = 0; u < T; u++) {
+                float dot = 0.0f;
+                for (int d = 0; d < hd; d++) {
+                    float q = qkv[(size_t)t * 3 * C + (size_t)h * hd + d] * scale;
+                    float k = qkv[(size_t)u * 3 * C + C + (size_t)h * hd + d] * scale;
+                    dot += q * k;
+                }
+                row[u] = dot;
+            }
+            float maxv = row[0];
+            for (int u = 1; u < T; u++) {
+                if (row[u] > maxv) maxv = row[u];
+            }
+            float sum = 0.0f;
+            for (int u = 0; u < T; u++) {
+                row[u] = expf(row[u] - maxv);
+                sum += row[u];
+            }
+            float inv = 1.0f / sum;
+            for (int u = 0; u < T; u++) row[u] *= inv;
+            float *ap = attn + (size_t)t * C + (size_t)h * hd;
+            for (int d = 0; d < hd; d++) {
+                float v = 0.0f;
+                for (int u = 0; u < T; u++) {
+                    v += row[u] * qkv[(size_t)u * 3 * C + 2 * C + (size_t)h * hd + d];
+                }
+                ap[d] = v;
+            }
+        }
+    }
+    linear_nn(attn, T, C, b->out_proj_w, C, b->out_proj_b, out);
+}
+
+static void conv_module_forward(const DcModel *m, const DcBlock *b,
+                                const float *x, float *out, int T,
+                                float *pw1, float *glu, float *dw) {
+    int C = m->hidden;
+    linear_nn(x, T, C, b->pw1_w, 2 * C, b->pw1_b, pw1);
+    for (int t = 0; t < T; t++) {
+        for (int c = 0; c < C; c++) {
+            float a = pw1[(size_t)t * 2 * C + c];
+            float gate = pw1[(size_t)t * 2 * C + C + c];
+            glu[(size_t)t * C + c] = a / (1.0f + expf(-gate));
+        }
+    }
+    int K = b->dw_kernel;
+    int pad = K / 2;
+    for (int t = 0; t < T; t++) {
+        for (int c = 0; c < C; c++) {
+            float sum = b->dw_b[c];
+            for (int k = 0; k < K; k++) {
+                int ti = t + k - pad;
+                if (ti < 0 || ti >= T) continue;
+                sum += b->dw_w[(size_t)c * K + (size_t)k] * glu[(size_t)ti * C + c];
+            }
+            dw[(size_t)t * C + c] = sum;
+        }
+    }
+    for (size_t i = 0; i < (size_t)T * C; i++) {
+        dw[i] = silu(dw[i]);
+    }
+    linear_nn(dw, T, C, b->pw2_w, C, b->pw2_b, out);
+}
+
+float *dc_model_forward(const DcModel *model, const float *spec,
+                        int T_in, int F_in, int *T_out,
+                        char *err, size_t err_len) {
+    if (F_in != model->input_bins) {
+        dc_set_error(err, err_len, "spectrogram has %d bins, model expects %d",
+                     F_in, model->input_bins);
+        return NULL;
+    }
+    if (T_in <= 0) {
+        dc_set_error(err, err_len, "empty spectrogram");
+        return NULL;
+    }
+
+    int H = T_in;
+    int W = F_in;
+    int in_c = 1;
+    float *x = (float *)dc_malloc((size_t)H * (size_t)W * sizeof(float), err, err_len);
+    if (x == NULL) return NULL;
+    memcpy(x, spec, (size_t)H * (size_t)W * sizeof(float));
+    for (int s = 0; s < model->n_frontend; s++) {
+        const DcFrontendStage *st = &model->frontend[s];
+        int Ho = (H + 2 * st->ph - st->kh) / st->sh + 1;
+        int Wo = (W + 2 * st->pw - st->kw) / st->sw + 1;
+        if (Ho <= 0 || Wo <= 0) {
+            dc_set_error(err, err_len, "audio is too short for the model frontend");
+            free(x);
+            return NULL;
+        }
+        float *xq = (float *)dc_malloc((size_t)in_c * (size_t)H * (size_t)W * sizeof(float),
+                                       err, err_len);
+        float *y = (float *)dc_malloc((size_t)st->out_channels * (size_t)Ho *
+                                      (size_t)Wo * sizeof(float), err, err_len);
+        if (xq == NULL || y == NULL) {
+            free(xq);
+            free(y);
+            free(x);
+            return NULL;
+        }
+        quantize_input(x, (size_t)in_c * (size_t)H * (size_t)W, st->input_scale,
+                       st->input_zero_point, xq);
+        conv2d(xq, in_c, H, W, st->weight, st->out_channels, st->kh, st->kw,
+               st->sh, st->sw, st->ph, st->pw, y, Ho, Wo);
+        groupnorm_relu(y, st->out_channels, Ho, Wo, st->groups,
+                       st->affine_w, st->affine_b);
+        free(xq);
+        free(x);
+        x = y;
+        H = Ho;
+        W = Wo;
+        in_c = st->out_channels;
+    }
+
+    int C = model->hidden;
+    int flat = model->flat;
+    if (in_c * W != flat) {
+        dc_set_error(err, err_len, "frontend produced %d values, expected %d",
+                     in_c * W, flat);
+        free(x);
+        return NULL;
+    }
+    float *flatx = (float *)dc_malloc((size_t)H * (size_t)flat * sizeof(float),
+                                      err, err_len);
+    if (flatx == NULL) {
+        free(x);
+        return NULL;
+    }
+    for (int t = 0; t < H; t++) {
+        for (int c = 0; c < in_c; c++) {
+            for (int w = 0; w < W; w++) {
+                flatx[(size_t)t * flat + (size_t)c * W + (size_t)w] =
+                    x[((size_t)c * H + (size_t)t) * W + (size_t)w];
+            }
+        }
+    }
+    free(x);
+
+    float *h = (float *)dc_malloc((size_t)H * (size_t)C * sizeof(float), err, err_len);
+    float *norm = (float *)dc_malloc((size_t)H * (size_t)C * sizeof(float), err, err_len);
+    float *ffn_tmp = (float *)dc_malloc((size_t)H * (size_t)model->ffn_hidden * sizeof(float),
+                                        err, err_len);
+    float *res = (float *)dc_malloc((size_t)H * (size_t)C * sizeof(float), err, err_len);
+    float *out = (float *)dc_malloc((size_t)H * (size_t)C * sizeof(float), err, err_len);
+    float *qkv = (float *)dc_malloc((size_t)H * 3 * (size_t)C * sizeof(float), err, err_len);
+    float *scores = (float *)dc_malloc((size_t)model->heads * (size_t)H * (size_t)H *
+                                       sizeof(float), err, err_len);
+    float *attn = (float *)dc_malloc((size_t)H * (size_t)C * sizeof(float), err, err_len);
+    float *pw1 = (float *)dc_malloc((size_t)H * 2 * (size_t)C * sizeof(float), err, err_len);
+    float *glu = (float *)dc_malloc((size_t)H * (size_t)C * sizeof(float), err, err_len);
+    float *dw = (float *)dc_malloc((size_t)H * (size_t)C * sizeof(float), err, err_len);
+    if (h == NULL || norm == NULL || ffn_tmp == NULL || res == NULL || out == NULL ||
+        qkv == NULL || scores == NULL || attn == NULL || pw1 == NULL ||
+        glu == NULL || dw == NULL) {
+        free(flatx); free(h); free(norm); free(ffn_tmp); free(res); free(out);
+        free(qkv); free(scores); free(attn); free(pw1); free(glu); free(dw);
+        return NULL;
+    }
+
+    linear_nt(flatx, H, flat, model->input_proj_w, C, model->input_proj_b, h);
+    free(flatx);
+    layernorm_rows(h, norm, H, C, model->input_norm_w, model->input_norm_b, 1e-6f);
+    memcpy(h, norm, (size_t)H * C * sizeof(float));
+    for (int t = 0; t < H; t++) {
+        for (int c = 0; c < C; c++) {
+            double angle = (double)t * (double)model->posenc_exp[c / 2];
+            float v = (c & 1) ? (float)cos(angle) : (float)sin(angle);
+            h[(size_t)t * C + c] += v;
+        }
+    }
+
+    const char *dump_blocks = getenv("DEEPCW_DUMP_BLOCKS");
+    for (int bi = 0; bi < model->blocks; bi++) {
+        const DcBlock *b = &model->block_data[bi];
+        memcpy(res, h, (size_t)H * C * sizeof(float));
+        layernorm_rows(h, norm, H, C, b->ffn1_norm_w, b->ffn1_norm_b, 1e-6f);
+        ffn_forward(norm, out, H, C, model->ffn_hidden,
+                    b->ffn1_w1, b->ffn1_b1, b->ffn1_w2, b->ffn1_b2, ffn_tmp);
+        for (size_t i = 0; i < (size_t)H * C; i++) {
+            h[i] = res[i] + 0.5f * out[i];
+        }
+
+        memcpy(res, h, (size_t)H * C * sizeof(float));
+        layernorm_rows(h, norm, H, C, b->attn_norm_w, b->attn_norm_b, 1e-6f);
+        attention_forward(model, b, norm, out, H, qkv, scores, attn);
+        for (size_t i = 0; i < (size_t)H * C; i++) {
+            h[i] = res[i] + out[i];
+        }
+
+        memcpy(res, h, (size_t)H * C * sizeof(float));
+        layernorm_rows(h, norm, H, C, b->conv_norm_w, b->conv_norm_b, 1e-6f);
+        conv_module_forward(model, b, norm, out, H, pw1, glu, dw);
+        for (size_t i = 0; i < (size_t)H * C; i++) {
+            h[i] = res[i] + out[i];
+        }
+
+        memcpy(res, h, (size_t)H * C * sizeof(float));
+        layernorm_rows(h, norm, H, C, b->ffn2_norm_w, b->ffn2_norm_b, 1e-6f);
+        ffn_forward(norm, out, H, C, model->ffn_hidden,
+                    b->ffn2_w1, b->ffn2_b1, b->ffn2_w2, b->ffn2_b2, ffn_tmp);
+        for (size_t i = 0; i < (size_t)H * C; i++) {
+            h[i] = res[i] + 0.5f * out[i];
+        }
+
+        layernorm_rows(h, norm, H, C, b->final_norm_w, b->final_norm_b, 1e-6f);
+        memcpy(h, norm, (size_t)H * C * sizeof(float));
+        if (dump_blocks != NULL) {
+            char path[1024];
+            snprintf(path, sizeof(path), "%s/block_%02d.bin", dump_blocks, bi);
+            FILE *df = fopen(path, "wb");
+            if (df != NULL) {
+                fwrite(h, sizeof(float), (size_t)H * C, df);
+                fclose(df);
+            }
+        }
+    }
+
+    layernorm_rows(h, norm, H, C, model->out_norm_w, model->out_norm_b, 1e-6f);
+    float *logits = (float *)dc_malloc((size_t)H * (size_t)model->classes * sizeof(float),
+                                       err, err_len);
+    if (logits != NULL) {
+        linear_nt(norm, H, C, model->cls_w, model->classes, model->cls_b, logits);
+        if (dump_blocks != NULL) {
+            char path[1024];
+            snprintf(path, sizeof(path), "%s/logits.bin", dump_blocks);
+            FILE *df = fopen(path, "wb");
+            if (df != NULL) {
+                fwrite(logits, sizeof(float), (size_t)H * (size_t)model->classes, df);
+                fclose(df);
+            }
+        }
+    }
+
+    free(h); free(norm); free(ffn_tmp); free(res); free(out);
+    free(qkv); free(scores); free(attn); free(pw1); free(glu); free(dw);
+    if (T_out != NULL) *T_out = H;
+    return logits;
+}
