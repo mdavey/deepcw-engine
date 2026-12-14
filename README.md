@@ -260,6 +260,10 @@ None of these tools is built, installed, or required to run the C decoder:
 See [`references/c-port-notes.md`](references/c-port-notes.md) for the ONNX field map,
 the validated model architecture, and known limitations.
 
+## AI Disclaimer
+
+This project was created with the assistance of LLMs.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
