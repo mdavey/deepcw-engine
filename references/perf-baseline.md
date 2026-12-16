@@ -4,7 +4,59 @@ Date: 2026-12-17
 Commit: 7d56bec (plus `make bench` harness), updated after the `linear_nt`
 SIMD change.
 
-## Current baseline (after `linear_nt` SIMD)
+## Current baseline (after `conv2d` SIMD)
+
+Channels-last `conv2d` with weights transposed at model load, 8-pixel tiled
+AVX-512/AVX2 kernels, and a channels-last C fallback; all paths bit-identical.
+Same host, flags, and pinned CPU 2, 10 runs:
+
+### Full model
+
+`--model model.onnx --metadata model.onnx.json --wav tests/fixtures/message_700_3200_mono16.wav`
+
+| Metric | After `linear_nt` | After `conv2d` | Change |
+|---|---:|---:|---:|
+| load | 2.41 ms | 1.76 ms | — |
+| decode | 4246.80 ms | **2863.07 ms** | 1.48× faster |
+| spectrogram | 43.78 ms | 44.36 ms | — |
+| model forward | 4200.95 ms | 2816.52 ms | 1.49× faster |
+| stitcher | 1.85 ms | 1.87 ms | — |
+| windows | 26 | 26 | |
+
+Per-ISA decode (3 runs): scalar/C 3470 ms, AVX2 3073 ms, AVX-512 2868 ms.
+
+### Narrow model
+
+`--model model_narrow.onnx --metadata model_narrow.onnx.json --wav tests/fixtures/message_800_3200_narrow16.wav`
+
+| Metric | After `linear_nt` | After `conv2d` | Change |
+|---|---:|---:|---:|
+| load | 0.25 ms | 0.32 ms | — |
+| decode | 112.90 ms | **109.04 ms** | 1.04× faster |
+| spectrogram | 5.78 ms | 5.93 ms | — |
+| model forward | 106.35 ms | 102.36 ms | 1.04× faster |
+| stitcher | 0.72 ms | 0.74 ms | — |
+
+Narrow frontend has small channel counts (12/24) so it mostly stays on the C
+fallback/AVX2 path; negligible impact.
+
+### Hardware counters (full model, 1 run)
+
+| Counter | Before `conv2d` | After `conv2d` |
+|---|---:|---:|
+| cycles | 21.62e9 | 14.78e9 |
+| instructions | 115.58e9 | 49.82e9 |
+| IPC | 5.35 | 3.37 |
+| branches | 18.90e9 | 4.97e9 |
+| branch-misses | 14.63e6 (0.077%) | 12.84e6 (0.26%) |
+| L1 dcache loads | 25.87e9 | 13.43e9 |
+| L1 dcache load misses | 2.41e9 (9.3%) | 2.43e9 (18.1%) |
+
+No-inline profile now: `linear_nn` 47.1%, `attention_forward` 27.5%,
+`linear_nt_avx512` 7.3%, `conv2d_avx512` 4.3%, `expf` 4.2%,
+`conv_module_forward` 1.7%.
+
+## After `linear_nt` SIMD
 
 Runtime-dispatched 4-token × 4-output blocked `linear_nt` (AVX-512 `t4n16`,
 AVX2 `t4n8`, portable C fallback); all paths bit-identical. Same host, flags,

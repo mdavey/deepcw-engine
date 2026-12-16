@@ -234,6 +234,26 @@ static int load_frontend(DcModel *model, char *err, size_t err_len) {
                     ((float)wq[(size_t)o * per_out + k] - z) * s;
             }
         }
+        st->weight_t = (float *)dc_malloc(wcount * sizeof(float), err, err_len);
+        if (st->weight_t == NULL) {
+            return -1;
+        }
+        for (int ky = 0; ky < st->kh; ky++) {
+            for (int kx = 0; kx < st->kw; kx++) {
+                for (int i = 0; i < st->in_channels; i++) {
+                    float *dst = st->weight_t +
+                        (((size_t)ky * (size_t)st->kw + (size_t)kx) *
+                         (size_t)st->in_channels + (size_t)i) *
+                        (size_t)st->out_channels;
+                    for (int o = 0; o < st->out_channels; o++) {
+                        dst[o] = st->weight[
+                            ((size_t)o * (size_t)st->in_channels + (size_t)i) *
+                            (size_t)st->kh * (size_t)st->kw +
+                            (size_t)ky * (size_t)st->kw + (size_t)kx];
+                    }
+                }
+            }
+        }
 
         const DcOnnxNode *reshape1 = find_consumer(m, conv->outputs[0], "Reshape");
         const DcOnnxNode *inst = reshape1 ? find_consumer(m, reshape1->outputs[0],
@@ -615,6 +635,7 @@ void dc_model_free(DcModel *model) {
     }
     for (int i = 0; i < model->n_frontend; i++) {
         free(model->frontend[i].weight);
+        free(model->frontend[i].weight_t);
     }
     free(model->block_data);
     dc_onnx_free(&model->onnx);
@@ -666,37 +687,241 @@ static void quantize_input(const float *x, size_t n, float scale, uint8_t zp,
     }
 }
 
-static void conv2d(const float *x, int in_c, int H, int W,
-                   const float *w, int out_c, int kh, int kw,
-                   int sh, int sw, int ph, int pw,
-                   float *y, int Ho, int Wo) {
-    size_t out_count = (size_t)out_c * (size_t)Ho * (size_t)Wo;
-    memset(y, 0, out_count * sizeof(float));
-    for (int o = 0; o < out_c; o++) {
-        for (int i = 0; i < in_c; i++) {
-            const float *wp = w + (((size_t)o * (size_t)in_c + (size_t)i) *
-                                   (size_t)kh * (size_t)kw);
-            const float *xp = x + (size_t)i * (size_t)H * (size_t)W;
+/* Channels-last conv: xpad is [H+2ph][W+2pw][in_c], wt is
+ * [kh][kw][in_c][out_c], y is [Ho][Wo][out_c]. */
+static void conv2d_c(const float *restrict xpad, const float *restrict wt,
+                     float *restrict y, const DcFrontendStage *st,
+                     int Ho, int Wo, int Wp) {
+    int O = st->out_channels;
+    int Ci = st->in_channels;
+    int kh = st->kh, kw = st->kw;
+    int sh = st->sh, sw = st->sw;
+    for (int oy = 0; oy < Ho; oy++) {
+        for (int ox = 0; ox < Wo; ox++) {
+            float *restrict yp = y + ((size_t)oy * (size_t)Wo + (size_t)ox) *
+                                     (size_t)O;
+            for (int o = 0; o < O; o++) {
+                yp[o] = 0.0f;
+            }
             for (int ky = 0; ky < kh; ky++) {
                 for (int kx = 0; kx < kw; kx++) {
-                    float wv = wp[(size_t)ky * (size_t)kw + (size_t)kx];
-                    int y0 = ky - ph;
-                    int x0 = kx - pw;
-                    for (int oy = 0; oy < Ho; oy++) {
-                        int iy = oy * sh + y0;
-                        if (iy < 0 || iy >= H) continue;
-                        float *yp = y + ((size_t)o * (size_t)Ho + (size_t)oy) * (size_t)Wo;
-                        const float *xrow = xp + (size_t)iy * (size_t)W;
-                        for (int ox = 0; ox < Wo; ox++) {
-                            int ix = ox * sw + x0;
-                            if (ix < 0 || ix >= W) continue;
-                            yp[ox] += wv * xrow[ix];
+                    const float *xp = xpad +
+                        (((size_t)(oy * sh + ky) * (size_t)Wp +
+                          (size_t)(ox * sw + kx)) * (size_t)Ci);
+                    for (int i = 0; i < Ci; i++) {
+                        float xv = xp[i];
+                        const float *restrict wv = wt +
+                            ((((size_t)ky * (size_t)kw + (size_t)kx) *
+                              (size_t)Ci + (size_t)i) * (size_t)O);
+                        for (int o = 0; o < O; o++) {
+                            yp[o] += xv * wv[o];
                         }
                     }
                 }
             }
         }
     }
+}
+
+#ifdef DC_HAVE_X86_SIMD
+__attribute__((target("avx2")))
+static void conv2d_avx2(const float *restrict xpad, const float *restrict wt,
+                        float *restrict y, const DcFrontendStage *st,
+                        int Ho, int Wo, int Wp) {
+    int O = st->out_channels;
+    int Ci = st->in_channels;
+    int kh = st->kh, kw = st->kw;
+    int sh = st->sh, sw = st->sw;
+    for (int oy = 0; oy < Ho; oy++) {
+        int ox = 0;
+        for (; ox + 8 <= Wo; ox += 8) {
+            for (int ob = 0; ob < O; ob += 8) {
+                __m256 acc[8];
+                for (int p = 0; p < 8; p++) {
+                    acc[p] = _mm256_setzero_ps();
+                }
+                for (int ky = 0; ky < kh; ky++) {
+                    for (int kx = 0; kx < kw; kx++) {
+                        const float *xp = xpad +
+                            (((size_t)(oy * sh + ky) * (size_t)Wp +
+                              (size_t)(ox * sw + kx)) * (size_t)Ci);
+                        for (int i = 0; i < Ci; i++) {
+                            __m256 wv = _mm256_loadu_ps(
+                                wt + ((((size_t)ky * (size_t)kw + (size_t)kx) *
+                                       (size_t)Ci + (size_t)i) * (size_t)O) +
+                                (size_t)ob);
+                            for (int p = 0; p < 8; p++) {
+                                __m256 xv = _mm256_broadcast_ss(
+                                    xp + (size_t)p * (size_t)sw * (size_t)Ci +
+                                    (size_t)i);
+                                acc[p] = _mm256_add_ps(acc[p],
+                                                       _mm256_mul_ps(xv, wv));
+                            }
+                        }
+                    }
+                }
+                for (int p = 0; p < 8; p++) {
+                    _mm256_storeu_ps(
+                        y + (((size_t)oy * (size_t)Wo + (size_t)(ox + p)) *
+                             (size_t)O) + (size_t)ob, acc[p]);
+                }
+            }
+        }
+        for (; ox < Wo; ox++) {
+            for (int ob = 0; ob < O; ob += 8) {
+                __m256 acc = _mm256_setzero_ps();
+                for (int ky = 0; ky < kh; ky++) {
+                    for (int kx = 0; kx < kw; kx++) {
+                        const float *xp = xpad +
+                            (((size_t)(oy * sh + ky) * (size_t)Wp +
+                              (size_t)(ox * sw + kx)) * (size_t)Ci);
+                        for (int i = 0; i < Ci; i++) {
+                            __m256 wv = _mm256_loadu_ps(
+                                wt + ((((size_t)ky * (size_t)kw + (size_t)kx) *
+                                       (size_t)Ci + (size_t)i) * (size_t)O) +
+                                (size_t)ob);
+                            __m256 xv = _mm256_broadcast_ss(xp + (size_t)i);
+                            acc = _mm256_add_ps(acc, _mm256_mul_ps(xv, wv));
+                        }
+                    }
+                }
+                _mm256_storeu_ps(
+                    y + (((size_t)oy * (size_t)Wo + (size_t)ox) * (size_t)O) +
+                    (size_t)ob, acc);
+            }
+        }
+    }
+}
+
+__attribute__((target("avx512f")))
+static void conv2d_avx512(const float *restrict xpad, const float *restrict wt,
+                          float *restrict y, const DcFrontendStage *st,
+                          int Ho, int Wo, int Wp) {
+    int O = st->out_channels;
+    int Ci = st->in_channels;
+    int kh = st->kh, kw = st->kw;
+    int sh = st->sh, sw = st->sw;
+    for (int oy = 0; oy < Ho; oy++) {
+        int ox = 0;
+        for (; ox + 8 <= Wo; ox += 8) {
+            for (int ob = 0; ob < O; ob += 16) {
+                __m512 acc[8];
+                for (int p = 0; p < 8; p++) {
+                    acc[p] = _mm512_setzero_ps();
+                }
+                for (int ky = 0; ky < kh; ky++) {
+                    for (int kx = 0; kx < kw; kx++) {
+                        const float *xp = xpad +
+                            (((size_t)(oy * sh + ky) * (size_t)Wp +
+                              (size_t)(ox * sw + kx)) * (size_t)Ci);
+                        for (int i = 0; i < Ci; i++) {
+                            __m512 wv = _mm512_loadu_ps(
+                                wt + ((((size_t)ky * (size_t)kw + (size_t)kx) *
+                                       (size_t)Ci + (size_t)i) * (size_t)O) +
+                                (size_t)ob);
+                            for (int p = 0; p < 8; p++) {
+                                __m512 xv = _mm512_set1_ps(
+                                    xp[(size_t)p * (size_t)sw * (size_t)Ci +
+                                       (size_t)i]);
+                                acc[p] = _mm512_add_ps(acc[p],
+                                                       _mm512_mul_ps(xv, wv));
+                            }
+                        }
+                    }
+                }
+                for (int p = 0; p < 8; p++) {
+                    _mm512_storeu_ps(
+                        y + (((size_t)oy * (size_t)Wo + (size_t)(ox + p)) *
+                             (size_t)O) + (size_t)ob, acc[p]);
+                }
+            }
+        }
+        for (; ox < Wo; ox++) {
+            for (int ob = 0; ob < O; ob += 16) {
+                __m512 acc = _mm512_setzero_ps();
+                for (int ky = 0; ky < kh; ky++) {
+                    for (int kx = 0; kx < kw; kx++) {
+                        const float *xp = xpad +
+                            (((size_t)(oy * sh + ky) * (size_t)Wp +
+                              (size_t)(ox * sw + kx)) * (size_t)Ci);
+                        for (int i = 0; i < Ci; i++) {
+                            __m512 wv = _mm512_loadu_ps(
+                                wt + ((((size_t)ky * (size_t)kw + (size_t)kx) *
+                                       (size_t)Ci + (size_t)i) * (size_t)O) +
+                                (size_t)ob);
+                            __m512 xv = _mm512_set1_ps(xp[(size_t)i]);
+                            acc = _mm512_add_ps(acc, _mm512_mul_ps(xv, wv));
+                        }
+                    }
+                }
+                _mm512_storeu_ps(
+                    y + (((size_t)oy * (size_t)Wo + (size_t)ox) * (size_t)O) +
+                    (size_t)ob, acc);
+            }
+        }
+    }
+}
+#endif
+
+static int conv2d(const float *x, int in_c, int H, int W,
+                  const DcFrontendStage *st, float *y, int Ho, int Wo,
+                  char *err, size_t err_len) {
+    int ph = st->ph, pw = st->pw;
+    int Hp = H + 2 * ph;
+    int Wp = W + 2 * pw;
+    int O = st->out_channels;
+    float *xpad = (float *)dc_calloc((size_t)Hp * (size_t)Wp * (size_t)in_c,
+                                     sizeof(float), err, err_len);
+    float *ycl = (float *)dc_malloc((size_t)Ho * (size_t)Wo * (size_t)O *
+                                    sizeof(float), err, err_len);
+    if (xpad == NULL || ycl == NULL) {
+        free(xpad);
+        free(ycl);
+        return -1;
+    }
+    for (int iy = 0; iy < H; iy++) {
+        for (int ix = 0; ix < W; ix++) {
+            float *dst = xpad +
+                (((size_t)(iy + ph) * (size_t)Wp + (size_t)(ix + pw)) *
+                 (size_t)in_c);
+            for (int c = 0; c < in_c; c++) {
+                dst[c] = x[(((size_t)c * (size_t)H + (size_t)iy) *
+                            (size_t)W + (size_t)ix)];
+            }
+        }
+    }
+
+    const float *wt = st->weight_t;
+    int used_isa = 0;
+#ifdef DC_HAVE_X86_SIMD
+    const char *isa = getenv("DEEPCW_SIMD");
+    if (__builtin_cpu_supports("avx512f") && O % 16 == 0 &&
+        (isa == NULL || strcmp(isa, "avx512") == 0)) {
+        conv2d_avx512(xpad, wt, ycl, st, Ho, Wo, Wp);
+        used_isa = 1;
+    } else if (__builtin_cpu_supports("avx2") && O % 8 == 0 &&
+               (isa == NULL || strcmp(isa, "avx2") == 0)) {
+        conv2d_avx2(xpad, wt, ycl, st, Ho, Wo, Wp);
+        used_isa = 1;
+    }
+#endif
+    if (!used_isa) {
+        conv2d_c(xpad, wt, ycl, st, Ho, Wo, Wp);
+    }
+
+    for (int oy = 0; oy < Ho; oy++) {
+        for (int ox = 0; ox < Wo; ox++) {
+            const float *src = ycl +
+                ((size_t)oy * (size_t)Wo + (size_t)ox) * (size_t)O;
+            for (int o = 0; o < O; o++) {
+                y[(((size_t)o * (size_t)Ho + (size_t)oy) * (size_t)Wo +
+                   (size_t)ox)] = src[o];
+            }
+        }
+    }
+    free(xpad);
+    free(ycl);
+    return 0;
 }
 
 static void groupnorm_relu(float *x, int C, int H, int W, int groups,
@@ -1070,8 +1295,12 @@ float *dc_model_forward(const DcModel *model, const float *spec,
         }
         quantize_input(x, (size_t)in_c * (size_t)H * (size_t)W, st->input_scale,
                        st->input_zero_point, xq);
-        conv2d(xq, in_c, H, W, st->weight, st->out_channels, st->kh, st->kw,
-               st->sh, st->sw, st->ph, st->pw, y, Ho, Wo);
+        if (conv2d(xq, in_c, H, W, st, y, Ho, Wo, err, err_len) != 0) {
+            free(xq);
+            free(y);
+            free(x);
+            return NULL;
+        }
         groupnorm_relu(y, st->out_channels, Ho, Wo, st->groups,
                        st->affine_w, st->affine_b);
         free(xq);

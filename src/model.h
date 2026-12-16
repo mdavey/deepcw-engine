@@ -19,6 +19,7 @@ typedef struct {
     float input_scale;
     uint8_t input_zero_point;
     float *weight;      /* [out_channels][in_channels][kh][kw], dequantized */
+    float *weight_t;    /* [kh][kw][in_channels][out_channels] for SIMD conv */
     const float *affine_w; /* [out_channels][1][1] */
     const float *affine_b;
 } DcFrontendStage;
