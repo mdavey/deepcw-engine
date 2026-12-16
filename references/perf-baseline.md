@@ -4,7 +4,57 @@ Date: 2026-12-17
 Commit: 7d56bec (plus `make bench` harness), updated after the `linear_nt`
 SIMD change.
 
-## Current baseline (after `linear_nn` SIMD)
+## Current baseline (after `attention_forward` SIMD)
+
+Attention QK/PV use pre-laid-out scaled Q / transposed K / gathered V and
+4-row blocked C, AVX2, and AVX-512 kernels; softmax max/sum/scale is vectorised
+(expf stays scalar). Same host, flags, and pinned CPU 2, 10 runs:
+
+### Full model
+
+`--model model.onnx --metadata model.onnx.json --wav tests/fixtures/message_700_3200_mono16.wav`
+
+| Metric | After `linear_nn` | After attention | Change |
+|---|---:|---:|---:|
+| load | 2.96 ms | 2.93 ms | — |
+| decode | 1621.67 ms | **802.09 ms** | 2.02× faster |
+| spectrogram | 44.48 ms | 45.59 ms | — |
+| model forward | 1574.73 ms | 754.59 ms | 2.09× faster |
+| stitcher | 1.87 ms | 1.88 ms | — |
+| windows | 26 | 26 | |
+
+Per-ISA decode (3 runs): scalar/C 1940 ms, AVX2 1115 ms, AVX-512 799 ms.
+Overall: 10370 ms original → **802 ms (12.9×)**.
+
+### Narrow model
+
+`--model model_narrow.onnx --metadata model_narrow.onnx.json --wav tests/fixtures/message_800_3200_narrow16.wav`
+
+| Metric | After `linear_nn` | After attention | Change |
+|---|---:|---:|---:|
+| load | 0.31 ms | 0.30 ms | — |
+| decode | 87.95 ms | **35.29 ms** | 2.49× faster |
+| spectrogram | 5.80 ms | 5.76 ms | — |
+| model forward | 81.38 ms | 28.73 ms | 2.83× faster |
+| stitcher | 0.71 ms | 0.72 ms | — |
+
+### Hardware counters (full model, 1 run)
+
+| Counter | Before attention | After attention |
+|---|---:|---:|
+| cycles | 8.30e9 | 4.18e9 |
+| instructions | 32.04e9 | 15.54e9 |
+| IPC | 3.86 | 3.72 |
+| branches | 3.73e9 | 1.84e9 |
+| branch-misses | 13.24e6 (0.36%) | 6.84e6 (0.17%) |
+| L1 dcache loads | 11.36e9 | 6.20e9 |
+| L1 dcache load misses | 2.40e9 (21.1%) | 0.85e9 (13.8%) |
+
+No-inline profile now: `linear_nt_avx512` 23.3%, `conv2d_avx512` 15.4%,
+`expf` 10.7%, `linear_nn_avx512` 9.2%, `conv_module_forward` 6.1%, `dot_nt`
+6.0%, `layernorm_rows` 3.7%, attention kernels ~7% combined.
+
+## After `linear_nn` SIMD
 
 Transposed `linear_nn` weights (`out_proj_wt`, `pw1_wt`, `pw2_wt` stored at
 model load) with 4-token blocked C/AVX2/AVX-512 kernels; bit-identical output.

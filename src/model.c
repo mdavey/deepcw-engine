@@ -1381,46 +1381,529 @@ static void ffn_forward(const float *x, float *out, int T, int C, int hidden,
     linear_nt(tmp, T, hidden, w2, C, b2, out);
 }
 
+static void attention_prep(float *qkv, float *kt, float *vt,
+                           int T, int C, int heads, int hd, float scale) {
+    for (int t = 0; t < T; t++) {
+        float *qrow = qkv + (size_t)t * 3 * (size_t)C;
+        for (int c = 0; c < C; c++) {
+            qrow[c] *= scale;
+        }
+    }
+    for (int h = 0; h < heads; h++) {
+        for (int d = 0; d < hd; d++) {
+            float *kdst = kt + ((size_t)h * (size_t)hd + (size_t)d) * (size_t)T;
+            for (int t = 0; t < T; t++) {
+                kdst[t] = qkv[(size_t)t * 3 * (size_t)C + (size_t)C +
+                              (size_t)h * (size_t)hd + (size_t)d] * scale;
+            }
+        }
+        for (int u = 0; u < T; u++) {
+            float *vdst = vt + ((size_t)h * (size_t)T + (size_t)u) * (size_t)hd;
+            const float *vsrc = qkv + (size_t)u * 3 * (size_t)C +
+                                2 * (size_t)C + (size_t)h * (size_t)hd;
+            for (int d = 0; d < hd; d++) {
+                vdst[d] = vsrc[d];
+            }
+        }
+    }
+}
+
+/* QK scores: qkv holds scaled Q, kt is scaled K in [h][d][T]. */
+static void attention_qk_c(const float *qkv, const float *kt, float *scores,
+                           int T, int C, int heads, int hd) {
+    for (int h = 0; h < heads; h++) {
+        int t = 0;
+        for (; t + 4 <= T; t += 4) {
+            const float *q0 = qkv + ((size_t)(t + 0) * 3 * (size_t)C +
+                                     (size_t)h * (size_t)hd);
+            const float *q1 = qkv + ((size_t)(t + 1) * 3 * (size_t)C +
+                                     (size_t)h * (size_t)hd);
+            const float *q2 = qkv + ((size_t)(t + 2) * 3 * (size_t)C +
+                                     (size_t)h * (size_t)hd);
+            const float *q3 = qkv + ((size_t)(t + 3) * 3 * (size_t)C +
+                                     (size_t)h * (size_t)hd);
+            int u = 0;
+            for (; u + 4 <= T; u += 4) {
+                float a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+                float b0 = 0, b1 = 0, b2 = 0, b3 = 0;
+                float c0 = 0, c1 = 0, c2 = 0, c3 = 0;
+                float e0 = 0, e1 = 0, e2 = 0, e3 = 0;
+                for (int d = 0; d < hd; d++) {
+                    const float *kr = kt + ((size_t)h * (size_t)hd + (size_t)d) *
+                                            (size_t)T + (size_t)u;
+                    float k0 = kr[0], k1 = kr[1], k2 = kr[2], k3 = kr[3];
+                    float q;
+                    q = q0[d]; a0 += q * k0; a1 += q * k1; a2 += q * k2; a3 += q * k3;
+                    q = q1[d]; b0 += q * k0; b1 += q * k1; b2 += q * k2; b3 += q * k3;
+                    q = q2[d]; c0 += q * k0; c1 += q * k1; c2 += q * k2; c3 += q * k3;
+                    q = q3[d]; e0 += q * k0; e1 += q * k1; e2 += q * k2; e3 += q * k3;
+                }
+                float *r;
+                r = scores + ((size_t)h * (size_t)T + (size_t)(t + 0)) * (size_t)T + u;
+                r[0] = a0; r[1] = a1; r[2] = a2; r[3] = a3;
+                r = scores + ((size_t)h * (size_t)T + (size_t)(t + 1)) * (size_t)T + u;
+                r[0] = b0; r[1] = b1; r[2] = b2; r[3] = b3;
+                r = scores + ((size_t)h * (size_t)T + (size_t)(t + 2)) * (size_t)T + u;
+                r[0] = c0; r[1] = c1; r[2] = c2; r[3] = c3;
+                r = scores + ((size_t)h * (size_t)T + (size_t)(t + 3)) * (size_t)T + u;
+                r[0] = e0; r[1] = e1; r[2] = e2; r[3] = e3;
+            }
+            for (; u < T; u++) {
+                float a = 0, b = 0, c = 0, e = 0;
+                for (int d = 0; d < hd; d++) {
+                    float k = kt[((size_t)h * (size_t)hd + (size_t)d) * (size_t)T +
+                                 (size_t)u];
+                    a += q0[d] * k; b += q1[d] * k;
+                    c += q2[d] * k; e += q3[d] * k;
+                }
+                scores[((size_t)h * (size_t)T + (size_t)(t + 0)) * (size_t)T + u] = a;
+                scores[((size_t)h * (size_t)T + (size_t)(t + 1)) * (size_t)T + u] = b;
+                scores[((size_t)h * (size_t)T + (size_t)(t + 2)) * (size_t)T + u] = c;
+                scores[((size_t)h * (size_t)T + (size_t)(t + 3)) * (size_t)T + u] = e;
+            }
+        }
+        for (; t < T; t++) {
+            const float *q = qkv + (size_t)t * 3 * (size_t)C +
+                             (size_t)h * (size_t)hd;
+            float *row = scores + ((size_t)h * (size_t)T + (size_t)t) * (size_t)T;
+            for (int u = 0; u < T; u++) {
+                float a = 0;
+                for (int d = 0; d < hd; d++) {
+                    a += q[d] * kt[((size_t)h * (size_t)hd + (size_t)d) *
+                                   (size_t)T + (size_t)u];
+                }
+                row[u] = a;
+            }
+        }
+    }
+}
+
+static void attention_softmax_c(float *scores, int rows, int T) {
+    for (int r = 0; r < rows; r++) {
+        float *row = scores + (size_t)r * (size_t)T;
+        float maxv = row[0];
+        for (int u = 1; u < T; u++) {
+            if (row[u] > maxv) maxv = row[u];
+        }
+        float sum = 0.0f;
+        for (int u = 0; u < T; u++) {
+            row[u] = expf(row[u] - maxv);
+            sum += row[u];
+        }
+        float inv = 1.0f / sum;
+        for (int u = 0; u < T; u++) row[u] *= inv;
+    }
+}
+
+/* P*V accumulation: vt is V in [h][u][hd]. */
+static void attention_pv_c(const float *vt, const float *scores, float *attn,
+                           int T, int C, int heads, int hd) {
+    for (int h = 0; h < heads; h++) {
+        for (int t = 0; t < T; t++) {
+            const float *restrict p = scores +
+                ((size_t)h * (size_t)T + (size_t)t) * (size_t)T;
+            const float *restrict vr = vt + (size_t)h * (size_t)T * (size_t)hd;
+            float *restrict ap = attn + (size_t)t * (size_t)C + (size_t)h * (size_t)hd;
+            for (int d = 0; d < hd; d++) ap[d] = 0.0f;
+            for (int u = 0; u < T; u++) {
+                float pu = p[u];
+                const float *restrict vu = vr + (size_t)u * (size_t)hd;
+                for (int d = 0; d < hd; d++) ap[d] += pu * vu[d];
+            }
+        }
+    }
+}
+
+#ifdef DC_HAVE_X86_SIMD
+__attribute__((target("avx2")))
+static void attention_qk_avx2(const float *qkv, const float *kt, float *scores,
+                              int T, int C, int heads, int hd) {
+    for (int h = 0; h < heads; h++) {
+        int t = 0;
+        for (; t + 4 <= T; t += 4) {
+            const float *q0 = qkv + ((size_t)(t + 0) * 3 * (size_t)C +
+                                     (size_t)h * (size_t)hd);
+            const float *q1 = qkv + ((size_t)(t + 1) * 3 * (size_t)C +
+                                     (size_t)h * (size_t)hd);
+            const float *q2 = qkv + ((size_t)(t + 2) * 3 * (size_t)C +
+                                     (size_t)h * (size_t)hd);
+            const float *q3 = qkv + ((size_t)(t + 3) * 3 * (size_t)C +
+                                     (size_t)h * (size_t)hd);
+            int u = 0;
+            for (; u + 8 <= T; u += 8) {
+                __m256 a = _mm256_setzero_ps(), b = a, c = a, e = a;
+                for (int d = 0; d < hd; d++) {
+                    __m256 kv = _mm256_loadu_ps(
+                        kt + ((size_t)h * (size_t)hd + (size_t)d) * (size_t)T +
+                        (size_t)u);
+                    a = _mm256_add_ps(a, _mm256_mul_ps(_mm256_broadcast_ss(q0 + d), kv));
+                    b = _mm256_add_ps(b, _mm256_mul_ps(_mm256_broadcast_ss(q1 + d), kv));
+                    c = _mm256_add_ps(c, _mm256_mul_ps(_mm256_broadcast_ss(q2 + d), kv));
+                    e = _mm256_add_ps(e, _mm256_mul_ps(_mm256_broadcast_ss(q3 + d), kv));
+                }
+                _mm256_storeu_ps(scores + ((size_t)h * (size_t)T + (size_t)(t + 0)) *
+                                 (size_t)T + u, a);
+                _mm256_storeu_ps(scores + ((size_t)h * (size_t)T + (size_t)(t + 1)) *
+                                 (size_t)T + u, b);
+                _mm256_storeu_ps(scores + ((size_t)h * (size_t)T + (size_t)(t + 2)) *
+                                 (size_t)T + u, c);
+                _mm256_storeu_ps(scores + ((size_t)h * (size_t)T + (size_t)(t + 3)) *
+                                 (size_t)T + u, e);
+            }
+            for (; u < T; u++) {
+                float a = 0, b = 0, c = 0, e = 0;
+                for (int d = 0; d < hd; d++) {
+                    float k = kt[((size_t)h * (size_t)hd + (size_t)d) * (size_t)T +
+                                 (size_t)u];
+                    a += q0[d] * k; b += q1[d] * k;
+                    c += q2[d] * k; e += q3[d] * k;
+                }
+                scores[((size_t)h * (size_t)T + (size_t)(t + 0)) * (size_t)T + u] = a;
+                scores[((size_t)h * (size_t)T + (size_t)(t + 1)) * (size_t)T + u] = b;
+                scores[((size_t)h * (size_t)T + (size_t)(t + 2)) * (size_t)T + u] = c;
+                scores[((size_t)h * (size_t)T + (size_t)(t + 3)) * (size_t)T + u] = e;
+            }
+        }
+        for (; t < T; t++) {
+            const float *q = qkv + (size_t)t * 3 * (size_t)C +
+                             (size_t)h * (size_t)hd;
+            float *row = scores + ((size_t)h * (size_t)T + (size_t)t) * (size_t)T;
+            int u = 0;
+            for (; u + 8 <= T; u += 8) {
+                __m256 a = _mm256_setzero_ps();
+                for (int d = 0; d < hd; d++) {
+                    __m256 kv = _mm256_loadu_ps(
+                        kt + ((size_t)h * (size_t)hd + (size_t)d) * (size_t)T +
+                        (size_t)u);
+                    a = _mm256_add_ps(a, _mm256_mul_ps(_mm256_broadcast_ss(q + d), kv));
+                }
+                _mm256_storeu_ps(row + u, a);
+            }
+            for (; u < T; u++) {
+                float a = 0;
+                for (int d = 0; d < hd; d++) {
+                    a += q[d] * kt[((size_t)h * (size_t)hd + (size_t)d) *
+                                   (size_t)T + (size_t)u];
+                }
+                row[u] = a;
+            }
+        }
+    }
+}
+
+__attribute__((target("avx2")))
+static float hmax256(__m256 v) {
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    lo = _mm_max_ps(lo, hi);
+    __m128 sh = _mm_movehl_ps(lo, lo);
+    lo = _mm_max_ps(lo, sh);
+    sh = _mm_shuffle_ps(lo, lo, 1);
+    lo = _mm_max_ss(lo, sh);
+    return _mm_cvtss_f32(lo);
+}
+
+__attribute__((target("avx2")))
+static void attention_softmax_avx2(float *scores, int rows, int T) {
+    for (int r = 0; r < rows; r++) {
+        float *row = scores + (size_t)r * (size_t)T;
+        __m256 vmax = _mm256_set1_ps(-INFINITY);
+        int u = 0;
+        for (; u + 8 <= T; u += 8) {
+            vmax = _mm256_max_ps(vmax, _mm256_loadu_ps(row + u));
+        }
+        float maxv = hmax256(vmax);
+        for (; u < T; u++) {
+            if (row[u] > maxv) maxv = row[u];
+        }
+        __m256 maxb = _mm256_set1_ps(maxv);
+        __m256 vsum = _mm256_setzero_ps();
+        u = 0;
+        for (; u + 8 <= T; u += 8) {
+            float tmp[8];
+            _mm256_storeu_ps(tmp, _mm256_sub_ps(_mm256_loadu_ps(row + u), maxb));
+            for (int j = 0; j < 8; j++) tmp[j] = expf(tmp[j]);
+            __m256 e = _mm256_loadu_ps(tmp);
+            _mm256_storeu_ps(row + u, e);
+            vsum = _mm256_add_ps(vsum, e);
+        }
+        float tmp[8];
+        _mm256_storeu_ps(tmp, vsum);
+        float sum = ((tmp[0] + tmp[1]) + (tmp[2] + tmp[3])) +
+                    ((tmp[4] + tmp[5]) + (tmp[6] + tmp[7]));
+        for (; u < T; u++) {
+            row[u] = expf(row[u] - maxv);
+            sum += row[u];
+        }
+        float inv = 1.0f / sum;
+        __m256 vinv = _mm256_set1_ps(inv);
+        u = 0;
+        for (; u + 8 <= T; u += 8) {
+            _mm256_storeu_ps(row + u, _mm256_mul_ps(_mm256_loadu_ps(row + u), vinv));
+        }
+        for (; u < T; u++) row[u] *= inv;
+    }
+}
+
+__attribute__((target("avx2")))
+static void attention_pv_avx2(const float *vt, const float *scores, float *attn,
+                              int T, int C, int heads, int hd) {
+    for (int h = 0; h < heads; h++) {
+        const float *vr = vt + (size_t)h * (size_t)T * (size_t)hd;
+        int t = 0;
+        for (; t + 4 <= T; t += 4) {
+            const float *p0 = scores + ((size_t)h * (size_t)T + (size_t)(t + 0)) *
+                                       (size_t)T;
+            const float *p1 = scores + ((size_t)h * (size_t)T + (size_t)(t + 1)) *
+                                       (size_t)T;
+            const float *p2 = scores + ((size_t)h * (size_t)T + (size_t)(t + 2)) *
+                                       (size_t)T;
+            const float *p3 = scores + ((size_t)h * (size_t)T + (size_t)(t + 3)) *
+                                       (size_t)T;
+            for (int db = 0; db < hd; db += 8) {
+                __m256 a = _mm256_setzero_ps(), b = a, c = a, e = a;
+                for (int u = 0; u < T; u++) {
+                    __m256 v = _mm256_loadu_ps(vr + (size_t)u * (size_t)hd + (size_t)db);
+                    a = _mm256_add_ps(a, _mm256_mul_ps(_mm256_broadcast_ss(p0 + u), v));
+                    b = _mm256_add_ps(b, _mm256_mul_ps(_mm256_broadcast_ss(p1 + u), v));
+                    c = _mm256_add_ps(c, _mm256_mul_ps(_mm256_broadcast_ss(p2 + u), v));
+                    e = _mm256_add_ps(e, _mm256_mul_ps(_mm256_broadcast_ss(p3 + u), v));
+                }
+                _mm256_storeu_ps(attn + (size_t)(t + 0) * (size_t)C +
+                                 (size_t)h * (size_t)hd + (size_t)db, a);
+                _mm256_storeu_ps(attn + (size_t)(t + 1) * (size_t)C +
+                                 (size_t)h * (size_t)hd + (size_t)db, b);
+                _mm256_storeu_ps(attn + (size_t)(t + 2) * (size_t)C +
+                                 (size_t)h * (size_t)hd + (size_t)db, c);
+                _mm256_storeu_ps(attn + (size_t)(t + 3) * (size_t)C +
+                                 (size_t)h * (size_t)hd + (size_t)db, e);
+            }
+        }
+        for (; t < T; t++) {
+            const float *p = scores + ((size_t)h * (size_t)T + (size_t)t) * (size_t)T;
+            for (int db = 0; db < hd; db += 8) {
+                __m256 a = _mm256_setzero_ps();
+                for (int u = 0; u < T; u++) {
+                    __m256 v = _mm256_loadu_ps(vr + (size_t)u * (size_t)hd + (size_t)db);
+                    a = _mm256_add_ps(a, _mm256_mul_ps(_mm256_broadcast_ss(p + u), v));
+                }
+                _mm256_storeu_ps(attn + (size_t)t * (size_t)C +
+                                 (size_t)h * (size_t)hd + (size_t)db, a);
+            }
+        }
+    }
+}
+
+__attribute__((target("avx512f")))
+static void attention_qk_avx512(const float *qkv, const float *kt, float *scores,
+                                int T, int C, int heads, int hd) {
+    for (int h = 0; h < heads; h++) {
+        int t = 0;
+        for (; t + 4 <= T; t += 4) {
+            const float *q0 = qkv + ((size_t)(t + 0) * 3 * (size_t)C +
+                                     (size_t)h * (size_t)hd);
+            const float *q1 = qkv + ((size_t)(t + 1) * 3 * (size_t)C +
+                                     (size_t)h * (size_t)hd);
+            const float *q2 = qkv + ((size_t)(t + 2) * 3 * (size_t)C +
+                                     (size_t)h * (size_t)hd);
+            const float *q3 = qkv + ((size_t)(t + 3) * 3 * (size_t)C +
+                                     (size_t)h * (size_t)hd);
+            int u = 0;
+            for (; u + 16 <= T; u += 16) {
+                __m512 a = _mm512_setzero_ps(), b = a, c = a, e = a;
+                for (int d = 0; d < hd; d++) {
+                    __m512 kv = _mm512_loadu_ps(
+                        kt + ((size_t)h * (size_t)hd + (size_t)d) * (size_t)T +
+                        (size_t)u);
+                    a = _mm512_add_ps(a, _mm512_mul_ps(_mm512_set1_ps(q0[d]), kv));
+                    b = _mm512_add_ps(b, _mm512_mul_ps(_mm512_set1_ps(q1[d]), kv));
+                    c = _mm512_add_ps(c, _mm512_mul_ps(_mm512_set1_ps(q2[d]), kv));
+                    e = _mm512_add_ps(e, _mm512_mul_ps(_mm512_set1_ps(q3[d]), kv));
+                }
+                _mm512_storeu_ps(scores + ((size_t)h * (size_t)T + (size_t)(t + 0)) *
+                                 (size_t)T + u, a);
+                _mm512_storeu_ps(scores + ((size_t)h * (size_t)T + (size_t)(t + 1)) *
+                                 (size_t)T + u, b);
+                _mm512_storeu_ps(scores + ((size_t)h * (size_t)T + (size_t)(t + 2)) *
+                                 (size_t)T + u, c);
+                _mm512_storeu_ps(scores + ((size_t)h * (size_t)T + (size_t)(t + 3)) *
+                                 (size_t)T + u, e);
+            }
+            for (; u < T; u++) {
+                float a = 0, b = 0, c = 0, e = 0;
+                for (int d = 0; d < hd; d++) {
+                    float k = kt[((size_t)h * (size_t)hd + (size_t)d) * (size_t)T +
+                                 (size_t)u];
+                    a += q0[d] * k; b += q1[d] * k;
+                    c += q2[d] * k; e += q3[d] * k;
+                }
+                scores[((size_t)h * (size_t)T + (size_t)(t + 0)) * (size_t)T + u] = a;
+                scores[((size_t)h * (size_t)T + (size_t)(t + 1)) * (size_t)T + u] = b;
+                scores[((size_t)h * (size_t)T + (size_t)(t + 2)) * (size_t)T + u] = c;
+                scores[((size_t)h * (size_t)T + (size_t)(t + 3)) * (size_t)T + u] = e;
+            }
+        }
+        for (; t < T; t++) {
+            const float *q = qkv + (size_t)t * 3 * (size_t)C +
+                             (size_t)h * (size_t)hd;
+            float *row = scores + ((size_t)h * (size_t)T + (size_t)t) * (size_t)T;
+            int u = 0;
+            for (; u + 16 <= T; u += 16) {
+                __m512 a = _mm512_setzero_ps();
+                for (int d = 0; d < hd; d++) {
+                    __m512 kv = _mm512_loadu_ps(
+                        kt + ((size_t)h * (size_t)hd + (size_t)d) * (size_t)T +
+                        (size_t)u);
+                    a = _mm512_add_ps(a, _mm512_mul_ps(_mm512_set1_ps(q[d]), kv));
+                }
+                _mm512_storeu_ps(row + u, a);
+            }
+            for (; u < T; u++) {
+                float a = 0;
+                for (int d = 0; d < hd; d++) {
+                    a += q[d] * kt[((size_t)h * (size_t)hd + (size_t)d) *
+                                   (size_t)T + (size_t)u];
+                }
+                row[u] = a;
+            }
+        }
+    }
+}
+
+__attribute__((target("avx512f")))
+static void attention_softmax_avx512(float *scores, int rows, int T) {
+    for (int r = 0; r < rows; r++) {
+        float *row = scores + (size_t)r * (size_t)T;
+        __m512 vmax = _mm512_set1_ps(-INFINITY);
+        int u = 0;
+        for (; u + 16 <= T; u += 16) {
+            vmax = _mm512_max_ps(vmax, _mm512_loadu_ps(row + u));
+        }
+        float maxv = _mm512_reduce_max_ps(vmax);
+        for (; u < T; u++) {
+            if (row[u] > maxv) maxv = row[u];
+        }
+        __m512 maxb = _mm512_set1_ps(maxv);
+        __m512 vsum = _mm512_setzero_ps();
+        u = 0;
+        for (; u + 16 <= T; u += 16) {
+            float tmp[16];
+            _mm512_storeu_ps(tmp, _mm512_sub_ps(_mm512_loadu_ps(row + u), maxb));
+            for (int j = 0; j < 16; j++) tmp[j] = expf(tmp[j]);
+            __m512 e = _mm512_loadu_ps(tmp);
+            _mm512_storeu_ps(row + u, e);
+            vsum = _mm512_add_ps(vsum, e);
+        }
+        float sum = _mm512_reduce_add_ps(vsum);
+        for (; u < T; u++) {
+            row[u] = expf(row[u] - maxv);
+            sum += row[u];
+        }
+        float inv = 1.0f / sum;
+        __m512 vinv = _mm512_set1_ps(inv);
+        u = 0;
+        for (; u + 16 <= T; u += 16) {
+            _mm512_storeu_ps(row + u, _mm512_mul_ps(_mm512_loadu_ps(row + u), vinv));
+        }
+        for (; u < T; u++) row[u] *= inv;
+    }
+}
+
+__attribute__((target("avx512f")))
+static void attention_pv_avx512(const float *vt, const float *scores, float *attn,
+                                int T, int C, int heads, int hd) {
+    for (int h = 0; h < heads; h++) {
+        const float *vr = vt + (size_t)h * (size_t)T * (size_t)hd;
+        int t = 0;
+        for (; t + 4 <= T; t += 4) {
+            const float *p0 = scores + ((size_t)h * (size_t)T + (size_t)(t + 0)) *
+                                       (size_t)T;
+            const float *p1 = scores + ((size_t)h * (size_t)T + (size_t)(t + 1)) *
+                                       (size_t)T;
+            const float *p2 = scores + ((size_t)h * (size_t)T + (size_t)(t + 2)) *
+                                       (size_t)T;
+            const float *p3 = scores + ((size_t)h * (size_t)T + (size_t)(t + 3)) *
+                                       (size_t)T;
+            for (int db = 0; db < hd; db += 16) {
+                __m512 a = _mm512_setzero_ps(), b = a, c = a, e = a;
+                for (int u = 0; u < T; u++) {
+                    __m512 v = _mm512_loadu_ps(vr + (size_t)u * (size_t)hd + (size_t)db);
+                    a = _mm512_add_ps(a, _mm512_mul_ps(_mm512_set1_ps(p0[u]), v));
+                    b = _mm512_add_ps(b, _mm512_mul_ps(_mm512_set1_ps(p1[u]), v));
+                    c = _mm512_add_ps(c, _mm512_mul_ps(_mm512_set1_ps(p2[u]), v));
+                    e = _mm512_add_ps(e, _mm512_mul_ps(_mm512_set1_ps(p3[u]), v));
+                }
+                _mm512_storeu_ps(attn + (size_t)(t + 0) * (size_t)C +
+                                 (size_t)h * (size_t)hd + (size_t)db, a);
+                _mm512_storeu_ps(attn + (size_t)(t + 1) * (size_t)C +
+                                 (size_t)h * (size_t)hd + (size_t)db, b);
+                _mm512_storeu_ps(attn + (size_t)(t + 2) * (size_t)C +
+                                 (size_t)h * (size_t)hd + (size_t)db, c);
+                _mm512_storeu_ps(attn + (size_t)(t + 3) * (size_t)C +
+                                 (size_t)h * (size_t)hd + (size_t)db, e);
+            }
+        }
+        for (; t < T; t++) {
+            const float *p = scores + ((size_t)h * (size_t)T + (size_t)t) * (size_t)T;
+            for (int db = 0; db < hd; db += 16) {
+                __m512 a = _mm512_setzero_ps();
+                for (int u = 0; u < T; u++) {
+                    __m512 v = _mm512_loadu_ps(vr + (size_t)u * (size_t)hd + (size_t)db);
+                    a = _mm512_add_ps(a, _mm512_mul_ps(_mm512_set1_ps(p[u]), v));
+                }
+                _mm512_storeu_ps(attn + (size_t)t * (size_t)C +
+                                 (size_t)h * (size_t)hd + (size_t)db, a);
+            }
+        }
+    }
+}
+#endif
+
 static void attention_forward(const DcModel *m, const DcBlock *b,
                               const float *x, float *out, int T,
-                              float *qkv, float *scores, float *attn) {
+                              float *qkv, float *kt, float *vt,
+                              float *scores, float *attn) {
     int C = m->hidden;
     int heads = m->heads;
     int hd = m->head_dim;
     linear_nt(x, T, C, b->in_proj_w, 3 * C, b->in_proj_b, qkv);
     float scale = powf((float)hd, -0.25f);
-    for (int h = 0; h < heads; h++) {
-        for (int t = 0; t < T; t++) {
-            float *row = scores + ((size_t)h * T + t) * T;
-            for (int u = 0; u < T; u++) {
-                float dot = 0.0f;
-                for (int d = 0; d < hd; d++) {
-                    float q = qkv[(size_t)t * 3 * C + (size_t)h * hd + d] * scale;
-                    float k = qkv[(size_t)u * 3 * C + C + (size_t)h * hd + d] * scale;
-                    dot += q * k;
-                }
-                row[u] = dot;
-            }
-            float maxv = row[0];
-            for (int u = 1; u < T; u++) {
-                if (row[u] > maxv) maxv = row[u];
-            }
-            float sum = 0.0f;
-            for (int u = 0; u < T; u++) {
-                row[u] = expf(row[u] - maxv);
-                sum += row[u];
-            }
-            float inv = 1.0f / sum;
-            for (int u = 0; u < T; u++) row[u] *= inv;
-            float *ap = attn + (size_t)t * C + (size_t)h * hd;
-            for (int d = 0; d < hd; d++) {
-                float v = 0.0f;
-                for (int u = 0; u < T; u++) {
-                    v += row[u] * qkv[(size_t)u * 3 * C + 2 * C + (size_t)h * hd + d];
-                }
-                ap[d] = v;
-            }
+    attention_prep(qkv, kt, vt, T, C, heads, hd, scale);
+    int sel = 0;
+#ifdef DC_HAVE_X86_SIMD
+    const char *isa = getenv("DEEPCW_SIMD");
+    if (__builtin_cpu_supports("avx512f") &&
+        (isa == NULL || strcmp(isa, "avx512") == 0)) {
+        sel = 2;
+    } else if (__builtin_cpu_supports("avx2") &&
+               (isa == NULL || strcmp(isa, "avx2") == 0)) {
+        sel = 1;
+    }
+#endif
+    if (sel == 2) {
+#ifdef DC_HAVE_X86_SIMD
+        attention_qk_avx512(qkv, kt, scores, T, C, heads, hd);
+        attention_softmax_avx512(scores, heads * T, T);
+        if (hd % 16 == 0) {
+            attention_pv_avx512(vt, scores, attn, T, C, heads, hd);
+        } else {
+            attention_pv_c(vt, scores, attn, T, C, heads, hd);
         }
+#endif
+    } else if (sel == 1) {
+#ifdef DC_HAVE_X86_SIMD
+        attention_qk_avx2(qkv, kt, scores, T, C, heads, hd);
+        attention_softmax_avx2(scores, heads * T, T);
+        if (hd % 8 == 0) {
+            attention_pv_avx2(vt, scores, attn, T, C, heads, hd);
+        } else {
+            attention_pv_c(vt, scores, attn, T, C, heads, hd);
+        }
+#endif
+    } else {
+        attention_qk_c(qkv, kt, scores, T, C, heads, hd);
+        attention_softmax_c(scores, heads * T, T);
+        attention_pv_c(vt, scores, attn, T, C, heads, hd);
     }
     linear_nn(attn, T, C, b->out_proj_wt, C, b->out_proj_b, out);
 }
@@ -1543,6 +2026,8 @@ float *dc_model_forward(const DcModel *model, const float *spec,
     float *res = (float *)dc_malloc((size_t)H * (size_t)C * sizeof(float), err, err_len);
     float *out = (float *)dc_malloc((size_t)H * (size_t)C * sizeof(float), err, err_len);
     float *qkv = (float *)dc_malloc((size_t)H * 3 * (size_t)C * sizeof(float), err, err_len);
+    float *kt = (float *)dc_malloc((size_t)H * (size_t)C * sizeof(float), err, err_len);
+    float *vt = (float *)dc_malloc((size_t)H * (size_t)C * sizeof(float), err, err_len);
     float *scores = (float *)dc_malloc((size_t)model->heads * (size_t)H * (size_t)H *
                                        sizeof(float), err, err_len);
     float *attn = (float *)dc_malloc((size_t)H * (size_t)C * sizeof(float), err, err_len);
@@ -1550,10 +2035,11 @@ float *dc_model_forward(const DcModel *model, const float *spec,
     float *glu = (float *)dc_malloc((size_t)H * (size_t)C * sizeof(float), err, err_len);
     float *dw = (float *)dc_malloc((size_t)H * (size_t)C * sizeof(float), err, err_len);
     if (h == NULL || norm == NULL || ffn_tmp == NULL || res == NULL || out == NULL ||
-        qkv == NULL || scores == NULL || attn == NULL || pw1 == NULL ||
-        glu == NULL || dw == NULL) {
+        qkv == NULL || kt == NULL || vt == NULL || scores == NULL || attn == NULL ||
+        pw1 == NULL || glu == NULL || dw == NULL) {
         free(flatx); free(h); free(norm); free(ffn_tmp); free(res); free(out);
-        free(qkv); free(scores); free(attn); free(pw1); free(glu); free(dw);
+        free(qkv); free(kt); free(vt); free(scores); free(attn);
+        free(pw1); free(glu); free(dw);
         return NULL;
     }
 
@@ -1582,7 +2068,7 @@ float *dc_model_forward(const DcModel *model, const float *spec,
 
         memcpy(res, h, (size_t)H * C * sizeof(float));
         layernorm_rows(h, norm, H, C, b->attn_norm_w, b->attn_norm_b, 1e-6f);
-        attention_forward(model, b, norm, out, H, qkv, scores, attn);
+        attention_forward(model, b, norm, out, H, qkv, kt, vt, scores, attn);
         for (size_t i = 0; i < (size_t)H * C; i++) {
             h[i] = res[i] + out[i];
         }
@@ -1632,7 +2118,8 @@ float *dc_model_forward(const DcModel *model, const float *spec,
     }
 
     free(h); free(norm); free(ffn_tmp); free(res); free(out);
-    free(qkv); free(scores); free(attn); free(pw1); free(glu); free(dw);
+    free(qkv); free(kt); free(vt); free(scores); free(attn);
+    free(pw1); free(glu); free(dw);
     if (T_out != NULL) *T_out = H;
     return logits;
 }
