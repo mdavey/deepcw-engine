@@ -4,7 +4,55 @@ Date: 2026-12-17
 Commit: 7d56bec (plus `make bench` harness), updated after the `linear_nt`
 SIMD change.
 
-## Current baseline (after `attention_forward` SIMD)
+## Current baseline (after vector `exp`)
+
+Vectorised polynomial `exp` (Cephes, ~1 ulp) used for SiLU (FFN and conv
+module), GLU gates, and attention softmax; scalar `expf` fallback. Same host,
+flags, and pinned CPU 2, 10 runs:
+
+### Full model
+
+`--model model.onnx --metadata model.onnx.json --wav tests/fixtures/message_700_3200_mono16.wav`
+
+| Metric | After attention | After vector exp | Change |
+|---|---:|---:|---:|
+| load | 2.93 ms | 3.00 ms | — |
+| decode | 802.09 ms | **700.73 ms** | 1.14× faster |
+| spectrogram | 45.59 ms | 45.83 ms | — |
+| model forward | 754.59 ms | 653.42 ms | 1.15× faster |
+| stitcher | 1.88 ms | 1.86 ms | — |
+
+Per-ISA decode (3 runs): scalar/C 1942 ms, AVX2 1025 ms, AVX-512 693 ms.
+Overall: 10370 ms original → **701 ms (14.8×)**.
+
+### Narrow model
+
+`--model model_narrow.onnx --metadata model_narrow.onnx.json --wav tests/fixtures/message_800_3200_narrow16.wav`
+
+| Metric | After attention | After vector exp | Change |
+|---|---:|---:|---:|
+| decode | 35.29 ms | **25.60 ms** | 1.38× faster |
+| spectrogram | 5.76 ms | 5.81 ms | — |
+| model forward | 28.73 ms | 19.01 ms | 1.51× faster |
+| stitcher | 0.72 ms | 0.73 ms | — |
+
+### Hardware counters (full model, 1 run)
+
+| Counter | Before vector exp | After vector exp |
+|---|---:|---:|
+| cycles | 4.18e9 | 3.63e9 |
+| instructions | 15.54e9 | 12.44e9 |
+| IPC | 3.72 | 3.43 |
+| branches | 1.84e9 | 1.44e9 |
+| branch-misses | 6.84e6 (0.17%) | 6.53e6 (0.18%) |
+| L1 dcache loads | 6.20e9 | 5.09e9 |
+| L1 dcache load misses | 0.85e9 (13.8%) | 0.85e9 (16.8%) |
+
+No-inline profile now: `linear_nt_avx512` 29.1%, `conv2d_avx512` 18.7%,
+`linear_nn_avx512` 10.9%, `dot_nt` 7.0%, `conv_module_forward` 5.7%,
+`layernorm_rows` 4.8%, `attention_qk_avx512` 3.2%, `exp_avx512_ps` 2.2%.
+
+## After `attention_forward` SIMD
 
 Attention QK/PV use pre-laid-out scaled Q / transposed K / gathered V and
 4-row blocked C, AVX2, and AVX-512 kernels; softmax max/sum/scale is vectorised

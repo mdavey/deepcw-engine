@@ -1366,18 +1366,196 @@ static void linear_nn(const float *x, int T, int K, const float *wt, int N,
     linear_nn_c(x, T, K, wt, N, b, y);
 }
 
+static int simd_level(void) {
+#ifdef DC_HAVE_X86_SIMD
+    const char *isa = getenv("DEEPCW_SIMD");
+    if (__builtin_cpu_supports("avx512f") &&
+        (isa == NULL || strcmp(isa, "avx512") == 0)) {
+        return 2;
+    }
+    if (__builtin_cpu_supports("avx2") &&
+        (isa == NULL || strcmp(isa, "avx2") == 0)) {
+        return 1;
+    }
+#endif
+    return 0;
+}
+
+#ifdef DC_HAVE_X86_SIMD
+__attribute__((target("avx2")))
+static __m256 exp_avx2_ps(__m256 x) {
+    x = _mm256_min_ps(x, _mm256_set1_ps(88.3762626647949f));
+    x = _mm256_max_ps(x, _mm256_set1_ps(-88.3762626647949f));
+    __m256 fx = _mm256_floor_ps(
+        _mm256_add_ps(_mm256_mul_ps(x, _mm256_set1_ps(1.44269504088896341f)),
+                      _mm256_set1_ps(0.5f)));
+    x = _mm256_sub_ps(x, _mm256_mul_ps(fx, _mm256_set1_ps(0.693359375f)));
+    x = _mm256_sub_ps(x, _mm256_mul_ps(fx, _mm256_set1_ps(-2.12194440e-4f)));
+    __m256 y = _mm256_set1_ps(1.9875691500E-4f);
+    y = _mm256_add_ps(_mm256_mul_ps(y, x), _mm256_set1_ps(1.3981999507E-3f));
+    y = _mm256_add_ps(_mm256_mul_ps(y, x), _mm256_set1_ps(8.3334519073E-3f));
+    y = _mm256_add_ps(_mm256_mul_ps(y, x), _mm256_set1_ps(4.1665795894E-2f));
+    y = _mm256_add_ps(_mm256_mul_ps(y, x), _mm256_set1_ps(1.6666665459E-1f));
+    y = _mm256_add_ps(_mm256_mul_ps(y, x), _mm256_set1_ps(5.0000001201E-1f));
+    __m256 x2 = _mm256_mul_ps(x, x);
+    y = _mm256_add_ps(_mm256_mul_ps(y, x2),
+                      _mm256_add_ps(x, _mm256_set1_ps(1.0f)));
+    __m256i e = _mm256_cvtps_epi32(fx);
+    e = _mm256_add_epi32(e, _mm256_set1_epi32(0x7f));
+    e = _mm256_slli_epi32(e, 23);
+    return _mm256_mul_ps(y, _mm256_castsi256_ps(e));
+}
+
+__attribute__((target("avx512f")))
+static __m512 exp_avx512_ps(__m512 x) {
+    x = _mm512_min_ps(x, _mm512_set1_ps(88.3762626647949f));
+    x = _mm512_max_ps(x, _mm512_set1_ps(-88.3762626647949f));
+    __m512 fx = _mm512_roundscale_ps(
+        _mm512_add_ps(_mm512_mul_ps(x, _mm512_set1_ps(1.44269504088896341f)),
+                      _mm512_set1_ps(0.5f)),
+        _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC);
+    x = _mm512_sub_ps(x, _mm512_mul_ps(fx, _mm512_set1_ps(0.693359375f)));
+    x = _mm512_sub_ps(x, _mm512_mul_ps(fx, _mm512_set1_ps(-2.12194440e-4f)));
+    __m512 y = _mm512_set1_ps(1.9875691500E-4f);
+    y = _mm512_add_ps(_mm512_mul_ps(y, x), _mm512_set1_ps(1.3981999507E-3f));
+    y = _mm512_add_ps(_mm512_mul_ps(y, x), _mm512_set1_ps(8.3334519073E-3f));
+    y = _mm512_add_ps(_mm512_mul_ps(y, x), _mm512_set1_ps(4.1665795894E-2f));
+    y = _mm512_add_ps(_mm512_mul_ps(y, x), _mm512_set1_ps(1.6666665459E-1f));
+    y = _mm512_add_ps(_mm512_mul_ps(y, x), _mm512_set1_ps(5.0000001201E-1f));
+    __m512 x2 = _mm512_mul_ps(x, x);
+    y = _mm512_add_ps(_mm512_mul_ps(y, x2),
+                      _mm512_add_ps(x, _mm512_set1_ps(1.0f)));
+    __m512i e = _mm512_cvtps_epi32(fx);
+    e = _mm512_add_epi32(e, _mm512_set1_epi32(0x7f));
+    e = _mm512_slli_epi32(e, 23);
+    return _mm512_mul_ps(y, _mm512_castsi512_ps(e));
+}
+#endif
+
 static float silu(float x) {
     return x / (1.0f + expf(-x));
+}
+
+static void silu_array_c(float *x, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        x[i] = silu(x[i]);
+    }
+}
+
+#ifdef DC_HAVE_X86_SIMD
+__attribute__((target("avx2")))
+static void silu_array_avx2(float *x, size_t n) {
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m256 v = _mm256_loadu_ps(x + i);
+        __m256 e = exp_avx2_ps(_mm256_sub_ps(_mm256_setzero_ps(), v));
+        _mm256_storeu_ps(x + i,
+                         _mm256_div_ps(v, _mm256_add_ps(_mm256_set1_ps(1.0f), e)));
+    }
+    for (; i < n; i++) x[i] = silu(x[i]);
+}
+
+__attribute__((target("avx512f")))
+static void silu_array_avx512(float *x, size_t n) {
+    size_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        __m512 v = _mm512_loadu_ps(x + i);
+        __m512 e = exp_avx512_ps(_mm512_sub_ps(_mm512_setzero_ps(), v));
+        _mm512_storeu_ps(x + i,
+                         _mm512_div_ps(v, _mm512_add_ps(_mm512_set1_ps(1.0f), e)));
+    }
+    for (; i < n; i++) x[i] = silu(x[i]);
+}
+#endif
+
+static void silu_array(float *x, size_t n) {
+    int sel = simd_level();
+#ifdef DC_HAVE_X86_SIMD
+    if (sel == 2) {
+        silu_array_avx512(x, n);
+        return;
+    }
+    if (sel == 1) {
+        silu_array_avx2(x, n);
+        return;
+    }
+#else
+    (void)sel;
+#endif
+    silu_array_c(x, n);
+}
+
+static void glu_rows_c(const float *a, float *glu, int T, int C) {
+    for (int t = 0; t < T; t++) {
+        const float *arow = a + ((size_t)t * 2 * (size_t)C);
+        const float *grow = arow + C;
+        float *out = glu + (size_t)t * (size_t)C;
+        for (int c = 0; c < C; c++) {
+            out[c] = arow[c] / (1.0f + expf(-grow[c]));
+        }
+    }
+}
+
+#ifdef DC_HAVE_X86_SIMD
+__attribute__((target("avx2")))
+static void glu_rows_avx2(const float *a, float *glu, int T, int C) {
+    for (int t = 0; t < T; t++) {
+        const float *arow = a + ((size_t)t * 2 * (size_t)C);
+        const float *grow = arow + C;
+        float *out = glu + (size_t)t * (size_t)C;
+        int c = 0;
+        for (; c + 8 <= C; c += 8) {
+            __m256 av = _mm256_loadu_ps(arow + c);
+            __m256 gv = _mm256_loadu_ps(grow + c);
+            __m256 e = exp_avx2_ps(_mm256_sub_ps(_mm256_setzero_ps(), gv));
+            _mm256_storeu_ps(out + c,
+                             _mm256_div_ps(av, _mm256_add_ps(_mm256_set1_ps(1.0f), e)));
+        }
+        for (; c < C; c++) out[c] = arow[c] / (1.0f + expf(-grow[c]));
+    }
+}
+
+__attribute__((target("avx512f")))
+static void glu_rows_avx512(const float *a, float *glu, int T, int C) {
+    for (int t = 0; t < T; t++) {
+        const float *arow = a + ((size_t)t * 2 * (size_t)C);
+        const float *grow = arow + C;
+        float *out = glu + (size_t)t * (size_t)C;
+        int c = 0;
+        for (; c + 16 <= C; c += 16) {
+            __m512 av = _mm512_loadu_ps(arow + c);
+            __m512 gv = _mm512_loadu_ps(grow + c);
+            __m512 e = exp_avx512_ps(_mm512_sub_ps(_mm512_setzero_ps(), gv));
+            _mm512_storeu_ps(out + c,
+                             _mm512_div_ps(av, _mm512_add_ps(_mm512_set1_ps(1.0f), e)));
+        }
+        for (; c < C; c++) out[c] = arow[c] / (1.0f + expf(-grow[c]));
+    }
+}
+#endif
+
+static void glu_rows(const float *a, float *glu, int T, int C) {
+    int sel = simd_level();
+#ifdef DC_HAVE_X86_SIMD
+    if (sel == 2) {
+        glu_rows_avx512(a, glu, T, C);
+        return;
+    }
+    if (sel == 1) {
+        glu_rows_avx2(a, glu, T, C);
+        return;
+    }
+#else
+    (void)sel;
+#endif
+    glu_rows_c(a, glu, T, C);
 }
 
 static void ffn_forward(const float *x, float *out, int T, int C, int hidden,
                         const float *w1, const float *b1,
                         const float *w2, const float *b2, float *tmp) {
     linear_nt(x, T, C, w1, hidden, b1, tmp);
-    size_t n = (size_t)T * (size_t)hidden;
-    for (size_t i = 0; i < n; i++) {
-        tmp[i] = silu(tmp[i]);
-    }
+    silu_array(tmp, (size_t)T * (size_t)hidden);
     linear_nt(tmp, T, hidden, w2, C, b2, out);
 }
 
@@ -1620,10 +1798,7 @@ static void attention_softmax_avx2(float *scores, int rows, int T) {
         __m256 vsum = _mm256_setzero_ps();
         u = 0;
         for (; u + 8 <= T; u += 8) {
-            float tmp[8];
-            _mm256_storeu_ps(tmp, _mm256_sub_ps(_mm256_loadu_ps(row + u), maxb));
-            for (int j = 0; j < 8; j++) tmp[j] = expf(tmp[j]);
-            __m256 e = _mm256_loadu_ps(tmp);
+            __m256 e = exp_avx2_ps(_mm256_sub_ps(_mm256_loadu_ps(row + u), maxb));
             _mm256_storeu_ps(row + u, e);
             vsum = _mm256_add_ps(vsum, e);
         }
@@ -1787,10 +1962,7 @@ static void attention_softmax_avx512(float *scores, int rows, int T) {
         __m512 vsum = _mm512_setzero_ps();
         u = 0;
         for (; u + 16 <= T; u += 16) {
-            float tmp[16];
-            _mm512_storeu_ps(tmp, _mm512_sub_ps(_mm512_loadu_ps(row + u), maxb));
-            for (int j = 0; j < 16; j++) tmp[j] = expf(tmp[j]);
-            __m512 e = _mm512_loadu_ps(tmp);
+            __m512 e = exp_avx512_ps(_mm512_sub_ps(_mm512_loadu_ps(row + u), maxb));
             _mm512_storeu_ps(row + u, e);
             vsum = _mm512_add_ps(vsum, e);
         }
@@ -1913,13 +2085,7 @@ static void conv_module_forward(const DcModel *m, const DcBlock *b,
                                 float *pw1, float *glu, float *dw) {
     int C = m->hidden;
     linear_nn(x, T, C, b->pw1_wt, 2 * C, b->pw1_b, pw1);
-    for (int t = 0; t < T; t++) {
-        for (int c = 0; c < C; c++) {
-            float a = pw1[(size_t)t * 2 * C + c];
-            float gate = pw1[(size_t)t * 2 * C + C + c];
-            glu[(size_t)t * C + c] = a / (1.0f + expf(-gate));
-        }
-    }
+    glu_rows(pw1, glu, T, C);
     int K = b->dw_kernel;
     int pad = K / 2;
     for (int t = 0; t < T; t++) {
@@ -1933,9 +2099,7 @@ static void conv_module_forward(const DcModel *m, const DcBlock *b,
             dw[(size_t)t * C + c] = sum;
         }
     }
-    for (size_t i = 0; i < (size_t)T * C; i++) {
-        dw[i] = silu(dw[i]);
-    }
+    silu_array(dw, (size_t)T * (size_t)C);
     linear_nn(dw, T, C, b->pw2_wt, C, b->pw2_b, out);
 }
 
