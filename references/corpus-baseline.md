@@ -39,6 +39,28 @@ The 25 non-exact files are shared model limitations, not C port differences:
 This baseline was taken after fixing the posterior-stitcher row-recycling bug
 described in `references/c-port-notes.md`.
 
+## Post-SIMD regression sweep (2026-12-17)
+
+After the `linear_nt`/`conv2d`/`linear_nn`/attention/vector-exp changes, a
+comparable 214-file corpus was regenerated with seed 1234 by invoking the
+generator once per fixed condition (10 messages × 4 WPM × 4 tones = 160 clean;
+4 SNR values × first 6 messages = 24 at 20 WPM / 700 Hz; 4 tuning offsets
+× 6 messages = 24 at 10 dB SNR / 20 WPM / 700 Hz; 6 fading files at 25 WPM /
+800 Hz / 8 dB SNR with 0.8 Hz, depth 0.7; `--append` after the first run).
+
+| Decoder / path | Exact | Mean CER | Mean WER | Transcript differences |
+|---|---:|---:|---:|---:|
+| Pre-SIMD (`96bf730`) | 190/214 | 0.0385 | 0.0769 | — |
+| Current AVX-512 (default) | 190/214 | 0.0385 | 0.0769 | **0** |
+| Current AVX2 (`DEEPCW_SIMD=avx2`) | 190/214 | 0.0385 | 0.0769 | **0** |
+| Current scalar (`DEEPCW_SIMD=scalar`) | 190/214 | 0.0385 | 0.0769 | **0** |
+
+All 214 transcripts are identical between the pre-SIMD decoder and every
+current SIMD path; the 24 non-exact files are model limitations. (The
+reconstructed corpus scores 190/214 vs the recorded 189/214 for the original
+sweep because the original per-group invocation details were not recorded; the
+old-vs-new comparison is on the same 214 WAVs and is the regression check.)
+
 ## Reproduce
 
 The sweep above was assembled by invoking the generator once per condition group.

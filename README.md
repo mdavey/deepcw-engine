@@ -207,6 +207,46 @@ See
 [`references/perf-baseline.md`](references/perf-baseline.md) for the recorded
 baseline and profiling notes.
 
+## Performance
+
+Everything is still **plain C11 on the CPU** — only libc and libm, no GPU, no
+BLAS, no ONNX Runtime, and no third-party libraries. The SIMD kernels are
+runtime-dispatched fast paths (`__builtin_cpu_supports`) with a portable C
+fallback, so the same source runs on non-x86 or older CPUs.
+
+The optimisations were driven by `perf` profiling, keeping output bit-identical
+to the previous implementation wherever possible (softmax vector sums and the
+polynomial exp differ by ~1 ulp):
+
+- **`linear_nt`**: transposed/blocked access pattern (4 tokens × 16 outputs)
+  with SSE2-auto-vectorised C, AVX2 and AVX-512 kernels.
+- **`conv2d`**: channels-last padded activations and pre-transposed weights,
+  eliminating inner-loop bounds branches and enabling vectorised/tiled kernels.
+- **`linear_nn`**: weights transposed at model load (`[K][N]`) and blocked
+  instruction kernels.
+- **`attention_forward`**: pre-scaled Q, transposed K and gathered V layouts,
+  then vectorised QK score, softmax and P·V kernels.
+- **`expf`**: vectorised degree-6 Cephes exp for SiLU (FFN/conv module), GLU
+  gates and attention softmax.
+
+Median decode times (10 runs, pinned CPU 2, gcc 16.2.1, `-O2`, AMD Ryzen AI
+Max+ 395):
+
+| Stage | Full model (25 s WAV) | Narrow model (~12 s WAV) |
+|---|---:|---:|
+| Original scalar C | 10370 ms | 184 ms |
+| `linear_nt` SIMD | 4247 ms | 113 ms |
+| `conv2d` channels-last SIMD | 2863 ms | 109 ms |
+| `linear_nn` transposed SIMD | 1622 ms | 88 ms |
+| `attention_forward` SIMD | 802 ms | 35 ms |
+| Vector `exp` | **701 ms** | **26 ms** |
+| **Overall speedup** | **14.8×** | **7.2×** |
+
+That is roughly 35× real-time for the full model and 470× for the narrow model.
+An AVX2-only path decodes the same full-model file in ~1.0 s and the portable C
+fallback in ~1.9 s. Note that these timings are machine- and compiler-dependent;
+use `make bench` and interleaved A/B runs on the same machine to track changes.
+
 ## Synthetic corpora and decoder comparison
 
 The repository includes a small CW synthesizer for building test corpora. It adds
