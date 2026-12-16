@@ -37,16 +37,19 @@ typedef struct {
     const float *in_proj_w;
     const float *in_proj_b;
     const float *out_proj_w;
+    float *out_proj_wt; /* [hidden][hidden], transposed for linear_nn */
     const float *out_proj_b;
 
     const float *conv_norm_w;
     const float *conv_norm_b;
     const float *pw1_w;
+    float *pw1_wt; /* [hidden][2*hidden], transposed for linear_nn */
     const float *pw1_b;
     const float *dw_w;
     const float *dw_b;
     int dw_kernel;
     const float *pw2_w;
+    float *pw2_wt; /* [hidden][hidden], transposed for linear_nn */
     const float *pw2_b;
 
     const float *ffn2_norm_w;

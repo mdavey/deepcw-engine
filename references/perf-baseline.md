@@ -4,7 +4,56 @@ Date: 2026-12-17
 Commit: 7d56bec (plus `make bench` harness), updated after the `linear_nt`
 SIMD change.
 
-## Current baseline (after `conv2d` SIMD)
+## Current baseline (after `linear_nn` SIMD)
+
+Transposed `linear_nn` weights (`out_proj_wt`, `pw1_wt`, `pw2_wt` stored at
+model load) with 4-token blocked C/AVX2/AVX-512 kernels; bit-identical output.
+Same host, flags, and pinned CPU 2, 10 runs:
+
+### Full model
+
+`--model model.onnx --metadata model.onnx.json --wav tests/fixtures/message_700_3200_mono16.wav`
+
+| Metric | After `conv2d` | After `linear_nn` | Change |
+|---|---:|---:|---:|
+| load | 1.76 ms | 2.96 ms | +weight transposes |
+| decode | 2863.07 ms | **1621.67 ms** | 1.77× faster |
+| spectrogram | 44.36 ms | 44.48 ms | — |
+| model forward | 2816.52 ms | 1574.73 ms | 1.79× faster |
+| stitcher | 1.87 ms | 1.87 ms | — |
+| windows | 26 | 26 | |
+
+Per-ISA decode (3 runs): scalar/C 2376 ms, AVX2 1879 ms, AVX-512 1630 ms.
+
+### Narrow model
+
+`--model model_narrow.onnx --metadata model_narrow.onnx.json --wav tests/fixtures/message_800_3200_narrow16.wav`
+
+| Metric | After `conv2d` | After `linear_nn` | Change |
+|---|---:|---:|---:|
+| load | 0.32 ms | 0.31 ms | — |
+| decode | 109.04 ms | **87.95 ms** | 1.24× faster |
+| spectrogram | 5.93 ms | 5.80 ms | — |
+| model forward | 102.36 ms | 81.38 ms | 1.26× faster |
+| stitcher | 0.74 ms | 0.71 ms | — |
+
+### Hardware counters (full model, 1 run)
+
+| Counter | Before `linear_nn` | After `linear_nn` |
+|---|---:|---:|
+| cycles | 14.78e9 | 8.30e9 |
+| instructions | 49.82e9 | 32.04e9 |
+| IPC | 3.37 | 3.86 |
+| branches | 4.97e9 | 3.73e9 |
+| branch-misses | 12.84e6 (0.26%) | 13.24e6 (0.36%) |
+| L1 dcache loads | 13.43e9 | 11.36e9 |
+| L1 dcache load misses | 2.43e9 (18.1%) | 2.40e9 (21.1%) |
+
+No-inline profile now: `attention_forward` 48.9%, `linear_nt_avx512` 12.6%,
+`expf` 8.5%, `conv2d_avx512` 8.1%, `linear_nn_avx512` 5.1%, `dot_nt` 3.2%,
+`conv_module_forward` 2.8%.
+
+## After `conv2d` SIMD
 
 Channels-last `conv2d` with weights transposed at model load, 8-pixel tiled
 AVX-512/AVX2 kernels, and a channels-last C fallback; all paths bit-identical.

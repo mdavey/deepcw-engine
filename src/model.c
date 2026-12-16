@@ -323,6 +323,23 @@ static int load_frontend(DcModel *model, char *err, size_t err_len) {
     return 0;
 }
 
+/* Transpose [N][K] row-major weights to [K][N] for linear_nn. */
+static float *transpose_nk(const float *w, int K, int N,
+                           char *err, size_t err_len) {
+    float *wt = (float *)dc_malloc((size_t)K * (size_t)N * sizeof(float),
+                                   err, err_len);
+    if (wt == NULL) {
+        return NULL;
+    }
+    for (int n = 0; n < N; n++) {
+        for (int k = 0; k < K; k++) {
+            wt[(size_t)k * (size_t)N + (size_t)n] =
+                w[(size_t)n * (size_t)K + (size_t)k];
+        }
+    }
+    return wt;
+}
+
 static int load_blocks(DcModel *model, char *err, size_t err_len) {
     const DcOnnxModel *m = &model->onnx;
     int count = 0;
@@ -398,6 +415,11 @@ static int load_blocks(DcModel *model, char *err, size_t err_len) {
         }
         b->in_proj_w = (const float *)inw->data;
         b->in_proj_b = (const float *)inb->data;
+        b->out_proj_wt = transpose_nk(b->out_proj_w, model->hidden,
+                                      model->hidden, err, err_len);
+        if (b->out_proj_wt == NULL) {
+            return -1;
+        }
 
         b->conv_norm_w = need_float_count(m, NAME("encoder.%d.conv_module.norm.weight", i),
                                           (size_t)model->hidden, err, err_len);
@@ -413,6 +435,11 @@ static int load_blocks(DcModel *model, char *err, size_t err_len) {
         const DcOnnxTensor *dwb = need_init(m, NAME("encoder.%d.conv_module.depthwise.bias", i),
                                             err, err_len);
         if (b->pw1_w == NULL || b->pw1_b == NULL || dwt == NULL || dwb == NULL) {
+            return -1;
+        }
+        b->pw1_wt = transpose_nk(b->pw1_w, model->hidden, 2 * model->hidden,
+                                 err, err_len);
+        if (b->pw1_wt == NULL) {
             return -1;
         }
         if (dwt->data_type != DC_ONNX_FLOAT || dwt->rank < 2) {
@@ -433,6 +460,11 @@ static int load_blocks(DcModel *model, char *err, size_t err_len) {
         b->pw2_b = need_float_count(m, NAME("encoder.%d.conv_module.pointwise_out.bias", i),
                                     (size_t)model->hidden, err, err_len);
         if (b->pw2_w == NULL || b->pw2_b == NULL) {
+            return -1;
+        }
+        b->pw2_wt = transpose_nk(b->pw2_w, model->hidden, model->hidden,
+                                 err, err_len);
+        if (b->pw2_wt == NULL) {
             return -1;
         }
 
@@ -636,6 +668,13 @@ void dc_model_free(DcModel *model) {
     for (int i = 0; i < model->n_frontend; i++) {
         free(model->frontend[i].weight);
         free(model->frontend[i].weight_t);
+    }
+    if (model->block_data != NULL) {
+        for (int i = 0; i < model->blocks; i++) {
+            free(model->block_data[i].out_proj_wt);
+            free(model->block_data[i].pw1_wt);
+            free(model->block_data[i].pw2_wt);
+        }
     }
     free(model->block_data);
     dc_onnx_free(&model->onnx);
@@ -1148,21 +1187,183 @@ static void linear_nt(const float *x, int T, int K, const float *w, int N,
     linear_nt_c(x, T, K, w, N, b, y);
 }
 
-/* y[t*N+n] = sum_k x[t*K+k] * w[n*K+k] + b[n] */
-static void linear_nn(const float *x, int T, int K, const float *w, int N,
-                      const float *b, float *y) {
-    for (int t = 0; t < T; t++) {
+/* y[t*N+n] = sum_k x[t*K+k] * wt[k*N+n] + b[n] */
+static void linear_nn_c(const float *x, int T, int K, const float *wt, int N,
+                        const float *b, float *y) {
+    int t = 0;
+    for (; t + 4 <= T; t += 4) {
+        const float *x0 = x + (size_t)(t + 0) * K;
+        const float *x1 = x + (size_t)(t + 1) * K;
+        const float *x2 = x + (size_t)(t + 2) * K;
+        const float *x3 = x + (size_t)(t + 3) * K;
+        int n = 0;
+        for (; n + 4 <= N; n += 4) {
+            float a0 = b ? b[n + 0] : 0.0f;
+            float a1 = b ? b[n + 1] : 0.0f;
+            float a2 = b ? b[n + 2] : 0.0f;
+            float a3 = b ? b[n + 3] : 0.0f;
+            float c0 = a0, c1 = a1, c2 = a2, c3 = a3;
+            float d0 = a0, d1 = a1, d2 = a2, d3 = a3;
+            float e0 = a0, e1 = a1, e2 = a2, e3 = a3;
+            for (int k = 0; k < K; k++) {
+                const float *wk = wt + (size_t)k * N + n;
+                float w0 = wk[0], w1 = wk[1], w2 = wk[2], w3 = wk[3];
+                float v;
+                v = x0[k]; a0 += v * w0; a1 += v * w1; a2 += v * w2; a3 += v * w3;
+                v = x1[k]; c0 += v * w0; c1 += v * w1; c2 += v * w2; c3 += v * w3;
+                v = x2[k]; d0 += v * w0; d1 += v * w1; d2 += v * w2; d3 += v * w3;
+                v = x3[k]; e0 += v * w0; e1 += v * w1; e2 += v * w2; e3 += v * w3;
+            }
+            float *y0 = y + (size_t)(t + 0) * N + n;
+            float *y1 = y + (size_t)(t + 1) * N + n;
+            float *y2 = y + (size_t)(t + 2) * N + n;
+            float *y3 = y + (size_t)(t + 3) * N + n;
+            y0[0] = a0; y0[1] = a1; y0[2] = a2; y0[3] = a3;
+            y1[0] = c0; y1[1] = c1; y1[2] = c2; y1[3] = c3;
+            y2[0] = d0; y2[1] = d1; y2[2] = d2; y2[3] = d3;
+            y3[0] = e0; y3[1] = e1; y3[2] = e2; y3[3] = e3;
+        }
+        const float *rows[4] = {x0, x1, x2, x3};
+        for (; n < N; n++) {
+            for (int r = 0; r < 4; r++) {
+                float s = b ? b[n] : 0.0f;
+                for (int k = 0; k < K; k++) {
+                    s += rows[r][k] * wt[(size_t)k * N + n];
+                }
+                y[(size_t)(t + r) * N + n] = s;
+            }
+        }
+    }
+    for (; t < T; t++) {
         const float *xp = x + (size_t)t * K;
         float *yp = y + (size_t)t * N;
         for (int n = 0; n < N; n++) {
-            const float *wp = w + (size_t)n * K;
-            float sum = b ? b[n] : 0.0f;
+            float s = b ? b[n] : 0.0f;
             for (int k = 0; k < K; k++) {
-                sum += xp[k] * wp[k];
+                s += xp[k] * wt[(size_t)k * N + n];
             }
-            yp[n] = sum;
+            yp[n] = s;
         }
     }
+}
+
+#ifdef DC_HAVE_X86_SIMD
+__attribute__((target("avx2")))
+static void linear_nn_avx2(const float *x, int T, int K, const float *wt, int N,
+                           const float *b, float *y) {
+    int t = 0;
+    for (; t + 4 <= T; t += 4) {
+        const float *x0 = x + (size_t)(t + 0) * K;
+        const float *x1 = x + (size_t)(t + 1) * K;
+        const float *x2 = x + (size_t)(t + 2) * K;
+        const float *x3 = x + (size_t)(t + 3) * K;
+        int n = 0;
+        for (; n + 8 <= N; n += 8) {
+            __m256 a = b ? _mm256_loadu_ps(b + n) : _mm256_setzero_ps();
+            __m256 c = a, d = a, e = a;
+            for (int k = 0; k < K; k++) {
+                __m256 wv = _mm256_loadu_ps(wt + (size_t)k * N + n);
+                a = _mm256_add_ps(a, _mm256_mul_ps(_mm256_broadcast_ss(x0 + k), wv));
+                c = _mm256_add_ps(c, _mm256_mul_ps(_mm256_broadcast_ss(x1 + k), wv));
+                d = _mm256_add_ps(d, _mm256_mul_ps(_mm256_broadcast_ss(x2 + k), wv));
+                e = _mm256_add_ps(e, _mm256_mul_ps(_mm256_broadcast_ss(x3 + k), wv));
+            }
+            _mm256_storeu_ps(y + (size_t)(t + 0) * N + n, a);
+            _mm256_storeu_ps(y + (size_t)(t + 1) * N + n, c);
+            _mm256_storeu_ps(y + (size_t)(t + 2) * N + n, d);
+            _mm256_storeu_ps(y + (size_t)(t + 3) * N + n, e);
+        }
+        const float *rows[4] = {x0, x1, x2, x3};
+        for (; n < N; n++) {
+            for (int r = 0; r < 4; r++) {
+                float s = b ? b[n] : 0.0f;
+                for (int k = 0; k < K; k++) {
+                    s += rows[r][k] * wt[(size_t)k * N + n];
+                }
+                y[(size_t)(t + r) * N + n] = s;
+            }
+        }
+    }
+    for (; t < T; t++) {
+        const float *xp = x + (size_t)t * K;
+        float *yp = y + (size_t)t * N;
+        for (int n = 0; n < N; n++) {
+            float s = b ? b[n] : 0.0f;
+            for (int k = 0; k < K; k++) {
+                s += xp[k] * wt[(size_t)k * N + n];
+            }
+            yp[n] = s;
+        }
+    }
+}
+
+__attribute__((target("avx512f")))
+static void linear_nn_avx512(const float *x, int T, int K, const float *wt, int N,
+                             const float *b, float *y) {
+    int t = 0;
+    for (; t + 4 <= T; t += 4) {
+        const float *x0 = x + (size_t)(t + 0) * K;
+        const float *x1 = x + (size_t)(t + 1) * K;
+        const float *x2 = x + (size_t)(t + 2) * K;
+        const float *x3 = x + (size_t)(t + 3) * K;
+        int n = 0;
+        for (; n + 16 <= N; n += 16) {
+            __m512 a = b ? _mm512_loadu_ps(b + n) : _mm512_setzero_ps();
+            __m512 c = a, d = a, e = a;
+            for (int k = 0; k < K; k++) {
+                __m512 wv = _mm512_loadu_ps(wt + (size_t)k * N + n);
+                a = _mm512_add_ps(a, _mm512_mul_ps(_mm512_set1_ps(x0[k]), wv));
+                c = _mm512_add_ps(c, _mm512_mul_ps(_mm512_set1_ps(x1[k]), wv));
+                d = _mm512_add_ps(d, _mm512_mul_ps(_mm512_set1_ps(x2[k]), wv));
+                e = _mm512_add_ps(e, _mm512_mul_ps(_mm512_set1_ps(x3[k]), wv));
+            }
+            _mm512_storeu_ps(y + (size_t)(t + 0) * N + n, a);
+            _mm512_storeu_ps(y + (size_t)(t + 1) * N + n, c);
+            _mm512_storeu_ps(y + (size_t)(t + 2) * N + n, d);
+            _mm512_storeu_ps(y + (size_t)(t + 3) * N + n, e);
+        }
+        const float *rows[4] = {x0, x1, x2, x3};
+        for (; n < N; n++) {
+            for (int r = 0; r < 4; r++) {
+                float s = b ? b[n] : 0.0f;
+                for (int k = 0; k < K; k++) {
+                    s += rows[r][k] * wt[(size_t)k * N + n];
+                }
+                y[(size_t)(t + r) * N + n] = s;
+            }
+        }
+    }
+    for (; t < T; t++) {
+        const float *xp = x + (size_t)t * K;
+        float *yp = y + (size_t)t * N;
+        for (int n = 0; n < N; n++) {
+            float s = b ? b[n] : 0.0f;
+            for (int k = 0; k < K; k++) {
+                s += xp[k] * wt[(size_t)k * N + n];
+            }
+            yp[n] = s;
+        }
+    }
+}
+#endif
+
+/* DEEPCW_SIMD=scalar|avx2|avx512 forces a path for testing/benchmarking. */
+static void linear_nn(const float *x, int T, int K, const float *wt, int N,
+                      const float *b, float *y) {
+#ifdef DC_HAVE_X86_SIMD
+    const char *isa = getenv("DEEPCW_SIMD");
+    if (__builtin_cpu_supports("avx512f") &&
+        (isa == NULL || strcmp(isa, "avx512") == 0)) {
+        linear_nn_avx512(x, T, K, wt, N, b, y);
+        return;
+    }
+    if (__builtin_cpu_supports("avx2") &&
+        (isa == NULL || strcmp(isa, "avx2") == 0)) {
+        linear_nn_avx2(x, T, K, wt, N, b, y);
+        return;
+    }
+#endif
+    linear_nn_c(x, T, K, wt, N, b, y);
 }
 
 static float silu(float x) {
@@ -1221,14 +1422,14 @@ static void attention_forward(const DcModel *m, const DcBlock *b,
             }
         }
     }
-    linear_nn(attn, T, C, b->out_proj_w, C, b->out_proj_b, out);
+    linear_nn(attn, T, C, b->out_proj_wt, C, b->out_proj_b, out);
 }
 
 static void conv_module_forward(const DcModel *m, const DcBlock *b,
                                 const float *x, float *out, int T,
                                 float *pw1, float *glu, float *dw) {
     int C = m->hidden;
-    linear_nn(x, T, C, b->pw1_w, 2 * C, b->pw1_b, pw1);
+    linear_nn(x, T, C, b->pw1_wt, 2 * C, b->pw1_b, pw1);
     for (int t = 0; t < T; t++) {
         for (int c = 0; c < C; c++) {
             float a = pw1[(size_t)t * 2 * C + c];
@@ -1252,7 +1453,7 @@ static void conv_module_forward(const DcModel *m, const DcBlock *b,
     for (size_t i = 0; i < (size_t)T * C; i++) {
         dw[i] = silu(dw[i]);
     }
-    linear_nn(dw, T, C, b->pw2_w, C, b->pw2_b, out);
+    linear_nn(dw, T, C, b->pw2_wt, C, b->pw2_b, out);
 }
 
 float *dc_model_forward(const DcModel *model, const float *spec,
