@@ -188,6 +188,25 @@ Run the sanitizer build with:
 make asan
 ```
 
+## Benchmark
+
+`make bench` builds a separate benchmark binary with stage timers and prints
+medians over repeated decodes of a WAV file:
+
+```bash
+make bench
+make bench BENCH_ARGS="--runs 10 --model model_narrow.onnx \
+  --metadata model_narrow.onnx.json \
+  --wav tests/fixtures/message_800_3200_narrow16.wav"
+```
+
+The benchmark measures model load, total decode, and the spectrogram, model
+forward, and stitcher stages. Set `DEEPCW_SIMD=scalar`, `avx2`, or `avx512` to
+force a linear-layer path (used by the tests and for benchmarking each path).
+See
+[`references/perf-baseline.md`](references/perf-baseline.md) for the recorded
+baseline and profiling notes.
+
 ## Synthetic corpora and decoder comparison
 
 The repository includes a small CW synthesizer for building test corpora. It adds

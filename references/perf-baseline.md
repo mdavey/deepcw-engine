@@ -1,0 +1,197 @@
+# Performance baseline
+
+Date: 2026-12-17
+Commit: 7d56bec (plus `make bench` harness), updated after the `linear_nt`
+SIMD change.
+
+## Current baseline (after `linear_nt` SIMD)
+
+Runtime-dispatched 4-token × 4-output blocked `linear_nt` (AVX-512 `t4n16`,
+AVX2 `t4n8`, portable C fallback); all paths bit-identical. Same host, flags,
+and pinned CPU 2, 10 runs:
+
+### Full model
+
+`--model model.onnx --metadata model.onnx.json --wav tests/fixtures/message_700_3200_mono16.wav`
+
+| Metric | Before | After | Change |
+|---|---:|---:|---:|
+| load | 2.32 ms | 2.41 ms | — |
+| decode | 10370.17 ms | **4246.80 ms** | 2.44× faster |
+| spectrogram | 43.59 ms | 43.78 ms | — |
+| model forward | 10324.66 ms | 4200.95 ms | 2.46× faster |
+| stitcher | 1.86 ms | 1.85 ms | — |
+| windows | 26 | 26 | |
+
+Per-ISA decode (3 runs): scalar/C 4784 ms, AVX2 4345 ms, AVX-512 4239 ms.
+
+### Narrow model
+
+`--model model_narrow.onnx --metadata model_narrow.onnx.json --wav tests/fixtures/message_800_3200_narrow16.wav`
+
+| Metric | Before | After | Change |
+|---|---:|---:|---:|
+| load | 0.38 ms | 0.25 ms | — |
+| decode | 184.07 ms | **112.90 ms** | 1.63× faster |
+| spectrogram | 5.78 ms | 5.78 ms | — |
+| model forward | 177.46 ms | 106.35 ms | 1.67× faster |
+| stitcher | 0.74 ms | 0.72 ms | — |
+| windows | 12 | 12 | |
+
+### Hardware counters (full model, 1 run)
+
+| Counter | Before | After |
+|---|---:|---:|
+| cycles | 52.69e9 | 21.62e9 |
+| instructions | 213.87e9 | 115.58e9 |
+| IPC | 4.06 | 5.35 |
+| branches | 33.18e9 | 18.90e9 |
+| branch-misses | 75.66e6 (0.23%) | 14.63e6 (0.077%) |
+| L1 dcache loads | 53.37e9 | 25.87e9 |
+| L1 dcache load misses | 13.98e9 (26.2%) | 2.41e9 (9.3%) |
+
+All tests pass and full/narrow logits and block outputs are bit-identical across
+`DEEPCW_SIMD=scalar`, `avx2`, and `avx512`. Remaining time is now dominated by
+`conv2d` and `linear_nn`.
+
+## Historical baseline (before `linear_nt` SIMD)
+
+Recorded before the `linear_nt` change described below.
+
+## Environment
+
+- CPU: AMD Ryzen AI Max+ 395, 32 threads (bench pinned with `taskset -c 2`)
+- Compiler: gcc 16.2.1
+- Flags: `-std=c11 -O2 -Wall -Wextra -Wpedantic` (plus `-DDC_BENCH` for stage timers)
+- Command: `make bench BENCH_ARGS="--runs 10 [workload flags]"`
+
+Medians of 10 runs in one process; each run is `deepcw_decoder_reset()` +
+`deepcw_decode_wav()`. `load` is the median of repeated
+`deepcw_decoder_create()`/`destroy()` calls (no process startup). Stage timers
+are compiled only into `build/bench`, never the library or CLI.
+
+## Full model
+
+`--model model.onnx --metadata model.onnx.json --wav tests/fixtures/message_700_3200_mono16.wav`
+
+| Metric | Median | Min |
+|---|---:|---:|
+| load | 2.32 ms | 2.22 ms |
+| decode | 10370.17 ms | 10355.26 ms |
+| spectrogram | 43.59 ms | |
+| model forward | 10324.66 ms | |
+| stitcher | 1.86 ms | |
+| other (WAV read, resample, alloc) | 0.05 ms | |
+
+26 windows per decode. Transcript:
+`THE QUICK BROWN FOX JUMPS OVER THE LAZY DOG`.
+
+## Narrow model
+
+`--model model_narrow.onnx --metadata model_narrow.onnx.json --wav tests/fixtures/message_800_3200_narrow16.wav`
+
+| Metric | Median | Min |
+|---|---:|---:|
+| load | 0.38 ms | 0.34 ms |
+| decode | 184.07 ms | 183.54 ms |
+| spectrogram | 5.78 ms | |
+| model forward | 177.46 ms | |
+| stitcher | 0.74 ms | |
+| other | 0.09 ms | |
+
+12 windows per decode. Transcript: `CQ CQ DE N0CALL K`.
+
+## Detailed profile
+
+Profile build (same optimisation flags as production, plus symbols and frame
+pointers):
+
+```bash
+cc -std=c11 -O2 -g -fno-omit-frame-pointer -DDC_BENCH -Iinclude -Isrc \
+  tools/bench.c src/ctc.c src/decoder.c src/fft.c src/json.c src/model.c \
+  src/onnx.c src/resample.c src/spectrogram.c src/stitcher.c src/util.c \
+  src/wav.c -o /tmp/opencode/bench-profile -lm
+
+perf record -o /tmp/opencode/perf-full.data -F 1999 -g --call-graph fp -- \
+  taskset -c 2 /tmp/opencode/bench-profile --runs 1
+perf report -i /tmp/opencode/perf-full.data --stdio --no-children --no-call-graph
+```
+
+### Full model — self time (% of cycles, `-O2` production build)
+
+`--wav tests/fixtures/message_700_3200_mono16.wav`, 26 windows, ~10.4 s.
+
+| Symbol | Self % |
+|---|---:|
+| `linear_nt` | 60.45% |
+| `dc_model_forward` (inlined attention, conv2d, conv module) | 24.27% |
+| `linear_nn` | 12.96% |
+| `expf` | 1.05% |
+| `layernorm_rows` | 0.28% |
+| `dc_fft_forward` | 0.10% |
+| `dc_spectrogram_compute` (inclusive) | 0.18% |
+
+With `-fno-inline` (same `-O2`, CQ fixture, 5 windows) the inlined bulk splits
+as: `linear_nt` 60.56%, `conv2d` 18.60%, `linear_nn` 13.19%,
+`attention_forward` 3.47%, `expf` 1.51%, `layernorm_rows` 0.37%,
+`conv_module_forward` 0.34%, `groupnorm_relu` 0.27%.
+
+`perf annotate` on `linear_nt` shows the inner loop is scalar (`movss`/`mulss`,
+no vectorisation) and two instructions account for ~30% of cycles. It reads
+weights as `w[k*N + n]` inside the `k` loop (stride `N`), unlike `linear_nn`
+which has a contiguous per-output row.
+
+### Narrow model — self time (% of cycles)
+
+`--model model_narrow.onnx --metadata model_narrow.onnx.json
+--wav tests/fixtures/message_800_3200_narrow16.wav`, 10 runs.
+
+| Symbol | Self % |
+|---|---:|
+| `linear_nt` | 41.94% |
+| `dc_model_forward` | 35.52% |
+| `linear_nn` | 10.89% |
+| `expf` | 5.62% |
+| `dc_fft_forward` | 2.90% |
+| `layernorm_rows` | 1.33% |
+| `dc_spectrogram_compute` (inclusive) | 0.25% |
+
+### Hardware counters
+
+`perf stat -e cycles,instructions,branches,branch-misses,L1-dcache-loads,L1-dcache-load-misses`
+on the production `build/bench`, pinned to CPU 2, 1 run (includes load; ~0.1%).
+
+| Counter | Full model | Narrow model |
+|---|---:|---:|
+| cycles | 52.69e9 | 0.959e9 |
+| instructions | 213.87e9 | 4.806e9 |
+| IPC | 4.06 | 5.01 |
+| branches | 33.18e9 | 0.613e9 |
+| branch-misses | 75.66e6 (0.23%) | 0.79e6 (0.13%) |
+| L1 dcache loads | 53.37e9 | 1.305e9 |
+| L1 dcache load misses | 13.98e9 (26.2%) | 87.9e6 (6.7%) |
+
+The high L1 miss rate on the full model fits `linear_nt`'s strided weight
+accesses.
+
+### Valgrind / callgrind
+
+Valgrind 3.25.1 cannot run any dynamically linked binary on this host: the
+system loader (`/usr/lib/ld-linux-x86-64.so.2`) executes AVX-512/EVEX
+instructions that its decoder does not support (`Illegal instruction` even for
+`/bin/true`). No callgrind baseline is recorded. Use `perf stat` and
+cycle/instruction counts above instead, or a non-AVX-512 loader if valgrind is
+needed later.
+
+## Notes
+
+- Model forward is ~99% of decode time on both models; `linear_nt` alone is
+  40–60% of cycles, followed by `conv2d`/inlined `dc_model_forward` and
+  `linear_nn`. Optimise there first.
+- Timings and counters are machine-dependent. For change tracking, compare two
+  binaries interleaved on the same machine instead of comparing against these
+  absolute numbers across machines. Anything under ~5% needs repeated runs to
+  be believable.
+- Stage timers measure `run_window()` regions; `other` is the decode total minus
+  spectrogram, model forward, and stitcher.
+- Per-window cost (decode time / windows): full ~399 ms, narrow ~15 ms.

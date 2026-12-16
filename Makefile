@@ -17,7 +17,10 @@ LIBOBJS := $(filter-out $(BUILD)/main.o,$(OBJS))
 TEST_NAMES := test_audio test_model test_decode test_stream
 TEST_BINS := $(addprefix $(BUILD)/,$(TEST_NAMES))
 
-.PHONY: all test clean asan
+BENCH := $(BUILD)/bench
+BENCH_SRCS := tools/bench.c $(filter-out src/main.c,$(SRCS))
+
+.PHONY: all test clean asan bench
 
 all: $(LIB) $(SHLIB) $(BIN)
 
@@ -41,6 +44,16 @@ $(BUILD)/test_%: tests/test_%.c $(LIB)
 
 test: $(TEST_BINS)
 	@for t in $(TEST_BINS); do echo "== $$t =="; ./$$t || exit 1; done
+	@for isa in scalar avx2 avx512; do \
+	  echo "== $(BUILD)/test_model ($$isa) =="; \
+	  DEEPCW_SIMD=$$isa ./$(BUILD)/test_model || exit 1; \
+	done
+
+bench: $(BENCH)
+	./$(BENCH) $(BENCH_ARGS)
+
+$(BENCH): $(BENCH_SRCS) | $(BUILD)
+	$(CC) $(CFLAGS) -DDC_BENCH $(CPPFLAGS) $(BENCH_SRCS) -o $@ $(LDFLAGS) $(LDLIBS)
 
 asan:
 	$(MAKE) clean

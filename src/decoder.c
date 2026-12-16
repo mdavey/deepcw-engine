@@ -1,3 +1,5 @@
+#define _POSIX_C_SOURCE 200809L
+
 #include "deepcw.h"
 #include "decoder.h"
 #include "model.h"
@@ -10,6 +12,27 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef DC_BENCH
+#include <time.h>
+double dc_bench_spec_s;
+double dc_bench_model_s;
+double dc_bench_stitch_s;
+unsigned long dc_bench_windows;
+static double dc_bench_now(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+#define DC_BENCH_DECL(name) double name = dc_bench_now()
+#define DC_BENCH_LAP(acc, name) do { \
+    double now = dc_bench_now(); \
+    (acc) += now - (name); \
+    (name) = now; \
+} while (0)
+#else
+#define DC_BENCH_DECL(name) ((void)0)
+#define DC_BENCH_LAP(acc, name) ((void)0)
+#endif
 
 #define MIN_PENDING_SECONDS 2.0
 #define STEP_SECONDS 1.0
@@ -145,12 +168,14 @@ static int run_window(deepcw_decoder *dec, int start_frame, size_t end_sample,
     size_t n_samples = end_sample - start_sample;
     DcFloats spec = {0};
     int spec_frames = 0;
+    DC_BENCH_DECL(bench_t);
     if (dc_spectrogram_compute(&dec->spectrogram, &dec->meta, audio, n_samples,
                                &spec, &spec_frames, err, err_len) != 0) {
         free(audio);
         return -1;
     }
     free(audio);
+    DC_BENCH_LAP(dc_bench_spec_s, bench_t);
 
     int model_frames = 0;
     float *logits = dc_model_forward(&dec->model, spec.v, spec_frames,
@@ -160,6 +185,7 @@ static int run_window(deepcw_decoder *dec, int start_frame, size_t end_sample,
     if (logits == NULL) {
         return -1;
     }
+    DC_BENCH_LAP(dc_bench_model_s, bench_t);
 
     if (dc_stitcher_add_window(&dec->stitcher, start_frame, logits,
                                model_frames, is_final, err, err_len) != 0) {
@@ -177,6 +203,10 @@ static int run_window(deepcw_decoder *dec, int start_frame, size_t end_sample,
     int rc = emit_text(dec, &committed, err, err_len);
     dc_lane_text_free(&committed);
     dc_lane_text_free(&pending);
+    DC_BENCH_LAP(dc_bench_stitch_s, bench_t);
+#ifdef DC_BENCH
+    dc_bench_windows++;
+#endif
     return rc;
 }
 
