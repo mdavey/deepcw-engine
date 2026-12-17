@@ -43,10 +43,17 @@ $(BUILD)/test_%: tests/test_%.c $(LIB)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(LIB) $(LDFLAGS) -o $@ $(LDLIBS)
 
 test: $(TEST_BINS)
-	@for t in $(TEST_BINS); do echo "== $$t =="; ./$$t || exit 1; done
-	@for isa in scalar avx2 avx512; do \
-	  echo "== $(BUILD)/test_model ($$isa) =="; \
-	  DEEPCW_SIMD=$$isa ./$(BUILD)/test_model || exit 1; \
+	@for isa in native scalar avx2 avx512; do \
+	  echo "== $$isa =="; \
+	  for t in $(TEST_BINS); do \
+	    echo " - $$t"; \
+	    if [ "$$isa" = native ]; then \
+	      env -u DEEPCW_SIMD ./$$t || exit 1; \
+	    else \
+	      DEEPCW_SIMD=$$isa ./$$t || exit 1; \
+	    fi; \
+	  done; \
+	  echo ""; \
 	done
 
 bench: $(BENCH)

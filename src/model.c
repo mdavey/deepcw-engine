@@ -726,6 +726,32 @@ static void quantize_input(const float *x, size_t n, float scale, uint8_t zp,
     }
 }
 
+enum SimdLevel {
+    SIMD_LEVEL_SCALAR = 0,
+    SIMD_LEVEL_AVX2 = 1,
+    SIMD_LEVEL_AVX512 = 2
+};
+
+/* DEEPCW_SIMD=scalar|avx2|avx512 forces a path for testing/benchmarking.
+ * Resolved once on first use so hot paths don't rescan the environment. */
+static enum SimdLevel simd_level(void) {
+    static int cached = -1;
+    if (cached >= 0) return (enum SimdLevel)cached;
+    cached = SIMD_LEVEL_SCALAR;
+#ifdef DC_HAVE_X86_SIMD
+    const char *isa = getenv("DEEPCW_SIMD");
+    if (isa == NULL) {
+        if (__builtin_cpu_supports("avx512f")) cached = SIMD_LEVEL_AVX512;
+        else if (__builtin_cpu_supports("avx2")) cached = SIMD_LEVEL_AVX2;
+    } else if (strcmp(isa, "avx512") == 0 && __builtin_cpu_supports("avx512f")) {
+        cached = SIMD_LEVEL_AVX512;
+    } else if (strcmp(isa, "avx2") == 0 && __builtin_cpu_supports("avx2")) {
+        cached = SIMD_LEVEL_AVX2;
+    }
+#endif
+    return (enum SimdLevel)cached;
+}
+
 /* Channels-last conv: xpad is [H+2ph][W+2pw][in_c], wt is
  * [kh][kw][in_c][out_c], y is [Ho][Wo][out_c]. */
 static void conv2d_c(const float *restrict xpad, const float *restrict wt,
@@ -933,13 +959,11 @@ static int conv2d(const float *x, int in_c, int H, int W,
     const float *wt = st->weight_t;
     int used_isa = 0;
 #ifdef DC_HAVE_X86_SIMD
-    const char *isa = getenv("DEEPCW_SIMD");
-    if (__builtin_cpu_supports("avx512f") && O % 16 == 0 &&
-        (isa == NULL || strcmp(isa, "avx512") == 0)) {
+    int sel = simd_level();
+    if (sel == SIMD_LEVEL_AVX512 && O % 16 == 0) {
         conv2d_avx512(xpad, wt, ycl, st, Ho, Wo, Wp);
         used_isa = 1;
-    } else if (__builtin_cpu_supports("avx2") && O % 8 == 0 &&
-               (isa == NULL || strcmp(isa, "avx2") == 0)) {
+    } else if (sel == SIMD_LEVEL_AVX2 && O % 8 == 0) {
         conv2d_avx2(xpad, wt, ycl, st, Ho, Wo, Wp);
         used_isa = 1;
     }
@@ -1172,14 +1196,12 @@ static void linear_nt_avx512(const float *x, int T, int K, const float *w, int N
 static void linear_nt(const float *x, int T, int K, const float *w, int N,
                       const float *b, float *y) {
 #ifdef DC_HAVE_X86_SIMD
-    const char *isa = getenv("DEEPCW_SIMD");
-    if (__builtin_cpu_supports("avx512f") &&
-        (isa == NULL || strcmp(isa, "avx512") == 0)) {
+    int sel = simd_level();
+    if (sel == SIMD_LEVEL_AVX512) {
         linear_nt_avx512(x, T, K, w, N, b, y);
         return;
     }
-    if (__builtin_cpu_supports("avx2") &&
-        (isa == NULL || strcmp(isa, "avx2") == 0)) {
+    if (sel == SIMD_LEVEL_AVX2) {
         linear_nt_avx2(x, T, K, w, N, b, y);
         return;
     }
@@ -1351,34 +1373,17 @@ static void linear_nn_avx512(const float *x, int T, int K, const float *wt, int 
 static void linear_nn(const float *x, int T, int K, const float *wt, int N,
                       const float *b, float *y) {
 #ifdef DC_HAVE_X86_SIMD
-    const char *isa = getenv("DEEPCW_SIMD");
-    if (__builtin_cpu_supports("avx512f") &&
-        (isa == NULL || strcmp(isa, "avx512") == 0)) {
+    int sel = simd_level();
+    if (sel == SIMD_LEVEL_AVX512) {
         linear_nn_avx512(x, T, K, wt, N, b, y);
         return;
     }
-    if (__builtin_cpu_supports("avx2") &&
-        (isa == NULL || strcmp(isa, "avx2") == 0)) {
+    if (sel == SIMD_LEVEL_AVX2) {
         linear_nn_avx2(x, T, K, wt, N, b, y);
         return;
     }
 #endif
     linear_nn_c(x, T, K, wt, N, b, y);
-}
-
-static int simd_level(void) {
-#ifdef DC_HAVE_X86_SIMD
-    const char *isa = getenv("DEEPCW_SIMD");
-    if (__builtin_cpu_supports("avx512f") &&
-        (isa == NULL || strcmp(isa, "avx512") == 0)) {
-        return 2;
-    }
-    if (__builtin_cpu_supports("avx2") &&
-        (isa == NULL || strcmp(isa, "avx2") == 0)) {
-        return 1;
-    }
-#endif
-    return 0;
 }
 
 #ifdef DC_HAVE_X86_SIMD
@@ -1471,11 +1476,11 @@ static void silu_array_avx512(float *x, size_t n) {
 static void silu_array(float *x, size_t n) {
     int sel = simd_level();
 #ifdef DC_HAVE_X86_SIMD
-    if (sel == 2) {
+    if (sel == SIMD_LEVEL_AVX512) {
         silu_array_avx512(x, n);
         return;
     }
-    if (sel == 1) {
+    if (sel == SIMD_LEVEL_AVX2) {
         silu_array_avx2(x, n);
         return;
     }
@@ -1537,11 +1542,11 @@ static void glu_rows_avx512(const float *a, float *glu, int T, int C) {
 static void glu_rows(const float *a, float *glu, int T, int C) {
     int sel = simd_level();
 #ifdef DC_HAVE_X86_SIMD
-    if (sel == 2) {
+    if (sel == SIMD_LEVEL_AVX512) {
         glu_rows_avx512(a, glu, T, C);
         return;
     }
-    if (sel == 1) {
+    if (sel == SIMD_LEVEL_AVX2) {
         glu_rows_avx2(a, glu, T, C);
         return;
     }
@@ -2041,18 +2046,8 @@ static void attention_forward(const DcModel *m, const DcBlock *b,
     linear_nt(x, T, C, b->in_proj_w, 3 * C, b->in_proj_b, qkv);
     float scale = powf((float)hd, -0.25f);
     attention_prep(qkv, kt, vt, T, C, heads, hd, scale);
-    int sel = 0;
-#ifdef DC_HAVE_X86_SIMD
-    const char *isa = getenv("DEEPCW_SIMD");
-    if (__builtin_cpu_supports("avx512f") &&
-        (isa == NULL || strcmp(isa, "avx512") == 0)) {
-        sel = 2;
-    } else if (__builtin_cpu_supports("avx2") &&
-               (isa == NULL || strcmp(isa, "avx2") == 0)) {
-        sel = 1;
-    }
-#endif
-    if (sel == 2) {
+    int sel = simd_level();
+    if (sel == SIMD_LEVEL_AVX512) {
 #ifdef DC_HAVE_X86_SIMD
         attention_qk_avx512(qkv, kt, scores, T, C, heads, hd);
         attention_softmax_avx512(scores, heads * T, T);
@@ -2062,7 +2057,7 @@ static void attention_forward(const DcModel *m, const DcBlock *b,
             attention_pv_c(vt, scores, attn, T, C, heads, hd);
         }
 #endif
-    } else if (sel == 1) {
+    } else if (sel == SIMD_LEVEL_AVX2) {
 #ifdef DC_HAVE_X86_SIMD
         attention_qk_avx2(qkv, kt, scores, T, C, heads, hd);
         attention_softmax_avx2(scores, heads * T, T);
